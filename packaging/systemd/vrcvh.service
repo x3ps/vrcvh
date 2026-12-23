@@ -1,0 +1,25 @@
+# Managed by vrcvh service
+[Unit]
+Description=VRChat Video Helper
+After=network.target
+
+[Service]
+Type=exec
+User=vrcvh
+EnvironmentFile=/etc/vrcvh/token.env
+ExecStart=/usr/local/bin/vrcvh serve --config /etc/vrcvh/config.toml
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+CapabilityBoundingSet=
+Restart=on-failure
+RestartSec=5s
+KillMode=mixed
+TimeoutStopSec=45s
+
+[Install]
+WantedBy=multi-user.target

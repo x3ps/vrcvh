@@ -1,0 +1,17 @@
+# Managed by vrcvh service
+[Unit]
+Description=VRChat Video Helper
+
+[Service]
+Type=exec
+EnvironmentFile=%h/.config/vrcvh/token.env
+ExecStart=%h/.local/bin/vrcvh serve --config %h/.config/vrcvh/config.toml
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=5s
+KillMode=mixed
+TimeoutStopSec=45s
+
+[Install]
+WantedBy=default.target
