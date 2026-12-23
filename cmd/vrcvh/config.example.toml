@@ -1,0 +1,121 @@
+# Set VRCVH_TOKEN in the service environment, never in this file. Use 32 random
+# bytes encoded as hex. Restart the server after changing the token or this file.
+# Paths are relative to this file. Use fresh storage, separate from old installs.
+
+[server]
+listen = "127.0.0.1:17654"
+# For remote players, expose only resolve and stream via Caddy over HTTPS.
+# Keep this listener private: the shared token grants full API access here.
+# public_url = "https://video.example.org"
+# trusted_proxies = ["127.0.0.1/32"]
+
+[storage]
+data = "data"
+cache = "cache"
+temp = "temp"
+key_file = "secrets/master.key"
+# import_root = "imports"
+
+# Leave tools unset for automatic lookup, or supply executable paths.
+# [tools]
+# yt_dlp = "tools/yt-dlp"
+# ffmpeg = "tools/ffmpeg"
+# ffprobe = "tools/ffprobe"
+# deno = "tools/deno"
+
+# [logging]
+# level = "info"
+# format = "text"
+
+# [access]
+# default_action = "allow"
+
+# [quality]
+# default = "default"
+
+# [cache]
+# mode = "persistent"
+# policy = "auto"
+# max_size = "100GiB"
+# min_free_space = "10GiB"
+
+# [temporary]
+# max_size = "10GiB"
+
+# [bandwidth]
+# download = "unlimited"
+# background = "unlimited"
+# upload = "unlimited"
+# stream = "unlimited"
+
+# [download]
+# concurrent = 4
+# connections_per_video = 4
+
+# [transcode]
+# mode = "auto"
+# threads = 4
+
+# [playback]
+# segment_duration = "2s"
+# start_buffer = "3s"
+
+# [live]
+# buffer_duration = "5m"
+# max_buffer_size = "512MiB"
+
+# [thumbnails]
+# mode = "auto"
+
+# History is shared by all clients.
+# [history]
+# enabled = true
+# retention = "90d"
+# record_ip = false
+
+# [proxy]
+# default = "direct"
+
+# Optional: use a trusted transparent FakeIP router (e.g. PassWall2) for
+# YouTube only. The router must block access to internal destinations.
+# [proxies.passwall2]
+# type = "direct"
+# allow_fake_ip = true
+#
+# [[rules]]
+# name = "youtube-fakeip"
+# match.domains = ["youtube.com", "youtu.be"]
+# proxy = "passwall2"
+
+# Omit secret_file for an unauthenticated proxy. Otherwise use a private
+# file (0600) containing one line in user:password format.
+# [proxies.office]
+# type = "https"
+# address = "proxy.example.org:443"
+# secret_file = "secrets/office"
+
+# [cookies]
+# default = "none"
+
+# Store Netscape cookies in a private file. Any player allowed to resolve
+# matching URLs may initiate playback with the selected server profile.
+# [profiles.video]
+# service = "youtube"
+# kind = "file"
+# source = "secrets/youtube.txt"
+
+# [[rules]]
+# name = "blocked-domain"
+# match.domains = ["bad.example"]
+# action = "deny"
+
+# [[rules]]
+# name = "video-site"
+# match.domains = ["youtube.com"]
+# cookies = "video"
+# proxy = "office"
+
+# Optional named CLI destination for --server office, not a playback URL.
+# [servers.office]
+# url = "http://127.0.0.1:17654"
+# token_env = "VRCVH_TOKEN"
