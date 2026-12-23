@@ -1,0 +1,8 @@
+# lorebook: the memory of this project. Agents read and write it only through `lb`.
+format = 1
+root = ".lorebook"   # the export: transport through git, never read by agents
+
+# Kinds beyond the defaults (decision, spec, logic, map, plan, doc):
+# [kinds.runbook]
+# folder = "runbooks"
+# key = "runbook-{slug}"
