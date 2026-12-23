@@ -80,7 +80,7 @@ func New(c config.Config, token string) (*Server, error) {
 		C: c, DB: db, Credentials: creds, Mux: http.NewServeMux(),
 		tokenHash: sha256.Sum256([]byte(token)), policy: p, newRoute: egress.New,
 	}
-	s.Mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ready\n") })
+	s.Mux.HandleFunc("GET /healthz", s.health)
 	s.resolver = resolver.New(c.Tools, s.workDir())
 	s.media = media.New(c.Tools, c.Settings)
 	s.handle("POST /inspect", s.inspect)
@@ -163,6 +163,9 @@ func (s *Server) guard(listen string, h http.Handler) http.Handler {
 			r.Header.Del("X-Forwarded-Proto")
 			r.Header.Del("X-Forwarded-For")
 		}
+		if !local || secure {
+			r.Header.Del(launchNonceHeader)
+		}
 		h.ServeHTTP(w, r)
 	})
 }
@@ -171,12 +174,16 @@ func (s *Server) Serve(ctx context.Context) error {
 	if err := s.startWorkers(); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	l, err := net.Listen("tcp", s.C.Server.Listen)
 	if err != nil {
 		return err
 	}
+	return s.serveListener(ctx, l)
+}
+
+func (s *Server) serveListener(ctx context.Context, l net.Listener) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	srv := &http.Server{
 		Handler: s.Handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second,
 		MaxHeaderBytes: 32768, ErrorLog: log.New(io.Discard, "", 0),
@@ -184,20 +191,26 @@ func (s *Server) Serve(ctx context.Context) error {
 	}
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(l) }()
+	var err error
 	select {
 	case <-ctx.Done():
 	case err = <-done:
+		done = nil
 	}
 	cancel()
 	stop, finish := context.WithTimeout(context.Background(), 10*time.Second)
 	defer finish()
+	shutdownErr := srv.Shutdown(stop)
+	if shutdownErr != nil {
+		shutdownErr = errors.Join(shutdownErr, srv.Close())
+	}
+	if done != nil {
+		err = <-done
+	}
 	if errors.Is(err, http.ErrServerClosed) {
 		err = nil
 	}
-	if e := srv.Shutdown(stop); e != nil {
-		return errors.Join(err, e, srv.Close())
-	}
-	return err
+	return errors.Join(err, shutdownErr)
 }
 func (s *Server) PrepareStorage() error {
 	for _, dir := range []string{s.C.Storage.Cache, s.C.Storage.Temp} {

@@ -26,6 +26,10 @@ func main() {
 	defer cancel()
 	cmd := rootCommand()
 	if err := cmd.ExecuteContext(ctx); err != nil {
+		var exit gameExit
+		if errors.As(err, &exit) {
+			os.Exit(int(exit))
+		}
 		if jsonMode, _ := cmd.PersistentFlags().GetBool("json"); jsonMode {
 			var e *api.Error
 			if !errors.As(err, &e) {
@@ -51,6 +55,7 @@ func rootCommand() *cobra.Command {
 	libraryCommands(root)
 	installerCommands(root)
 	serviceCommands(root)
+	launchCommands(root)
 	return root
 }
 func serverConfigPath(cmd *cobra.Command) string {

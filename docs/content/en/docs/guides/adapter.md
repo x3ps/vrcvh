@@ -68,7 +68,7 @@ vrcvh wrapper uninstall vrchat
 vrcvh wrapper status vrchat
 ```
 
-Uninstall restores the verified backup or, if there was no original, removes just the adapter executable. It also removes the journal and only the client file it created. Expect `installed` to be false. If no resolver was saved, let the game restore its own tools. Remove the token from the game’s launch environment if you no longer need it and restart Steam. The server and library are separate.
+Uninstall restores the verified backup or, if there was no original, removes just the adapter executable. It also removes the journal and only the client file it created. Expect `installed` to be false. If no resolver was saved, let the game restore its own tools. Restore your previous Steam launch options, remove the token from the game’s environment if no longer needed and restart Steam. The server and library are separate.
 
 ## Handle a conflict
 

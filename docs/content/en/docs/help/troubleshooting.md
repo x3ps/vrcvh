@@ -16,7 +16,7 @@ Start with the symptom. Change **one thing at a time**. Use only material you ma
 
 Close the game. If discovery finds zero or multiple directories, repeat [the preview]({{< relref "/docs/start/vrchat" >}}) with the actual `--path` or `--target`. For Proton, check the library containing app `438100`, including Flatpak. Do not invent a directory.
 
-For `missing or invalid backend token`, quit Steam completely and relaunch from the environment with the correct `token_env`. `cannot read vrcvh.toml beside the wrapper` means the adapter cannot read its own file, not the server TOML. Check the journal and [repair or roll back]({{< relref "/docs/guides/adapter" >}}). If the target, backup or configuration is unfamiliar, preserve it and stop. `--force` does not authorize replacing unknown files.
+For `missing or invalid backend token` with `launch`, check stderr, the [token source and file permissions]({{< relref "/docs/start/vrchat" >}}) and that the adapter uses `VRCVH_TOKEN`. Without `launch`, quit Steam completely and relaunch from the environment with the correct `token_env`. `cannot read vrcvh.toml beside the wrapper` means the adapter cannot read its own file, not the server TOML. Check the journal and [repair or roll back]({{< relref "/docs/guides/adapter" >}}). If the target, backup or configuration is unfamiliar, preserve it and stop. `--force` does not authorize replacing unknown files.
 
 ## Server won’t start
 

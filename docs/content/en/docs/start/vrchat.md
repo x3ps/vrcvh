@@ -32,9 +32,47 @@ vrcvh wrapper status vrchat
 
 Preserve `yt-dlp.original.exe` if present and the journal shown by the installer. For more than one server, use [adapter TOML]({{< relref "/docs/reference/wrapper" >}}) instead of `--backend`.
 
-## Start Steam with the token
+## Set VRChat launch options
 
-The game needs to inherit `VRCVH_TOKEN` when Steam starts. **Never paste the token into launch options.** Steam and its children can read the variable. Use a trusted session and fully exit Steam before changing it.
+**Never put the token in Steam launch options.** With `vrcvh launch`, the game command and processes inheriting its environment can read the token. Use a trusted command. The installed adapter must already point to the same backend and use `VRCVH_TOKEN`; launch does not edit `vrcvh.toml`.
+
+For a local server, place a private `token.env` beside the server TOML, outside the game directory. Write just `VRCVH_TOKEN=VALUE`, replacing `VALUE` with the server’s **32 random bytes in hex**, not a password. No quotes, spaces, comments or BOM. Use a regular file, not a symlink. On Linux use mode `0600` or `0400`. On Windows use local NTFS with your account as owner and only your account granted access, including inherited permissions. An existing `VRCVH_TOKEN` takes precedence over this file; `--env-file` overrides both.
+
+In Steam → VRChat → Properties → Launch Options, choose **one** line. Replace the paths with your absolute paths. Leave `%command%` unquoted and keep any game flags **after** it. Start VRChat normally through Steam, without selecting a game EXE or Proton yourself.
+
+**Linux and Proton**
+
+```text
+"/home/player/.local/bin/vrcvh" launch --config "/home/player/.config/vrcvh/config.toml" -- %command%
+```
+
+**Windows**
+
+```text
+"C:\Apps\VRCVH\vrcvh.exe" launch --config "C:\Users\Player\VRCVH\config.toml" -- %command%
+```
+
+With `--config`, launch starts a loopback server or verifies that the existing one knows the secret. Its own settings apply if reused. Verification is only at startup; keep the adapter address trusted. A server started here stops when the direct Steam command exits, even if a second game still uses it. If setup fails, the game starts without the token. The adapter will refuse playback, not restore the original resolver.
+
+### Separate service or Steam Flatpak
+
+For a trusted remote server, an older server without launch verification, or a loader that exits early, run the server independently and use `--client-only`. This mode does **not** check the backend. Give the player a private client token file, not access to the service TOML, key or data.
+
+For Flatpak, run the server **outside** the sandbox. Place only the executable Linux `vrcvh` (from `make build`, built without CGO) and a client `token.env` with mode `0600` in `~/vrcvh-steam`. Grant read-only access and restart Steam:
+
+```sh
+flatpak override --user --filesystem="$HOME/vrcvh-steam:ro" com.valvesoftware.Steam
+```
+
+```text
+"/home/player/vrcvh-steam/vrcvh" launch --client-only --env-file "/home/player/vrcvh-steam/token.env" -- %command%
+```
+
+Other sandbox processes can also read that file. [Steam Flatpak shares the network](https://github.com/flathub/com.valvesoftware.Steam/blob/master/com.valvesoftware.Steam.yml); no host execution, whole-home or server directory [permissions](https://docs.flatpak.org/en/latest/sandbox-permissions.html) are needed.
+
+## Alternative: start Steam with the token
+
+Without `launch`, start the server separately. Steam and all its children can read the variable. Use a trusted session and fully exit Steam before changing it.
 
 ### Windows
 

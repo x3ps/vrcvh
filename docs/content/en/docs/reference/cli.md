@@ -22,6 +22,14 @@ Use `vrcvh COMMAND [flags]`. Replace `ID`, `CURSOR` and example filenames with a
 | `vrcvh doctor [--config FILE]` | Check startup settings, token, tools, writable storage and port **before** starting. `FAIL` makes the command fail. No remote probe. | `vrcvh doctor --json` |
 | `vrcvh serve [--config FILE]` | Run the server in the foreground with the startup token and TOML. Stop with Ctrl+C; restart to apply changes. | `vrcvh serve --config config.toml` |
 
+### Launch a game
+
+`vrcvh launch (--config FILE | --client-only) [--env-file FILE] -- COMMAND [ARG...]`
+
+Choose exactly one mode. `--config` requires an explicit server TOML and a loopback listener. Launch waits for authenticated readiness and stops only its own server when the direct command exits. `--client-only` skips configuration and backend checks. Neither accepts `--server`. Everything after `--` goes to the game without shell expansion. See [Steam launch options]({{< relref "/docs/start/vrchat" >}}).
+
+The first selected source wins: private `--env-file`, a present `VRCVH_TOKEN` (even empty), or `token.env` beside `--config`. Relative paths start in the working directory. A bad source, configuration or local server produces a warning on stderr (`{"warning":"…"}` with `--json`) and runs the command without the token. Syntax and process start errors exit 1. Otherwise launch returns the game’s exit code, or 1 for termination by signal.
+
 ### Shell completion
 
 `vrcvh completion` lists generators. Each command below prints a script; it does not install it. All four accept `--no-descriptions` to omit descriptions (included by default).
