@@ -1,0 +1,38 @@
+{{ define "main" }}
+<main class="landing" id="content">
+  <section class="hero">
+    <div>
+      <p class="eyebrow">VRChat Video Helper</p>
+      <h1>{{ .Params.first }} <span>{{ .Params.second }}</span></h1>
+      <p class="intro">{{ .Description }}</p>
+      <div class="actions">
+        <a class="primary" href="{{ (.Site.GetPage "/docs").RelPermalink }}">{{ .Params.read }} →</a>
+        <a href="{{ .Site.Params.repository }}">GitHub ↗</a>
+      </div>
+      <p class="fine">{{ .Params.scope }}</p>
+    </div>
+    <figure>
+      {{ partial "signal.html" . }}
+      <figcaption>{{ range .Params.stages }}<span>{{ . }}</span>{{ end }}</figcaption>
+    </figure>
+  </section>
+  <section class="story">
+    <h2>{{ .Params.story }}</h2>
+    <div>{{ .Content }}<a class="byline" href="https://x3ps.dev/">x3ps</a></div>
+  </section>
+  <h2>{{ .Params.features }}</h2>
+  <div class="features">
+    {{ range $i, $card := .Params.cards }}
+      <a href="{{ ($.Site.GetPage $card.path).RelPermalink }}">
+        <span class="number">0{{ add $i 1 }}</span>
+        <h3>{{ $card.title }}</h3><p>{{ $card.example }}</p>
+        {{ $card.link }} →
+      </a>
+    {{ end }}
+  </div>
+  <section class="closing">
+    <h2>{{ .Params.limits }}</h2>
+    <div><p>{{ .Params.note }}</p><a href="{{ (.Site.GetPage "/docs").RelPermalink }}">{{ .Params.read }} →</a></div>
+  </section>
+</main>
+{{ end }}

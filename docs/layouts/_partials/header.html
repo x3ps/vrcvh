@@ -1,0 +1,15 @@
+<header class="top">
+  <nav class="bar" aria-label="{{ T "main" }}">
+    <a class="brand" href="{{ .Site.Home.RelPermalink }}">{{ partial "mark.html" . }}VRCVH</a>
+    {{ if not .IsHome }}
+      <pagefind-config base-url="{{ relURL "" }}" bundle-path="{{ relURL "pagefind/" }}"></pagefind-config>
+      <pagefind-modal-trigger></pagefind-modal-trigger>
+      <pagefind-modal></pagefind-modal>
+    {{ end }}
+    <a href="{{ (.Site.GetPage "/docs").RelPermalink }}">{{ T "docs" }}</a>
+    <a href="{{ .Site.Params.repository }}">GitHub</a>
+    {{ range .AllTranslations }}{{ if ne .Language.Lang $.Language.Lang }}
+      <a class="language" lang="{{ .Language.Locale }}" hreflang="{{ .Language.Locale }}" href="{{ .RelPermalink }}">{{ .Language.Label }}</a>
+    {{ end }}{{ end }}
+  </nav>
+</header>

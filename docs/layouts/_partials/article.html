@@ -1,0 +1,24 @@
+<div class="reader">
+  {{ $nav := partial "navigation.html" . }}
+  <aside class="side">
+    <div class="desktop">{{ $nav }}</div>
+    <details class="mobile"><summary>{{ T "sections" }}</summary>{{ $nav }}</details>
+  </aside>
+  {{ if .Fragments.Headings }}
+    <aside class="toc"><strong>{{ T "toc" }}</strong>{{ .TableOfContents }}</aside>
+  {{ end }}
+  <main id="content">
+    <nav class="trail" aria-label="{{ T "trail" }}">
+      {{ range .Ancestors.Reverse }}<a href="{{ .RelPermalink }}">{{ if .IsHome }}VRCVH{{ else }}{{ .Title }}{{ end }}</a>{{ end }}
+    </nav>
+    <article data-pagefind-body>
+      <h1>{{ .Title }}</h1>
+      {{ .Content }}
+    </article>
+    {{ if .IsSection }}
+      <div class="children">
+        {{ range .Pages.ByWeight }}<a href="{{ .RelPermalink }}"><strong>{{ .Title }} →</strong><span>{{ .Description }}</span></a>{{ end }}
+      </div>
+    {{ end }}
+  </main>
+</div>

@@ -1,0 +1,8 @@
+<nav aria-label="{{ T "sections" }}">
+  {{ range (.Site.GetPage "/docs").Pages.ByWeight }}
+    <a class="group" href="{{ .RelPermalink }}"{{ if eq . $ }} aria-current="page"{{ end }}>{{ .Title }}</a>
+    {{ range .Pages.ByWeight }}
+      <a href="{{ .RelPermalink }}"{{ if eq . $ }} aria-current="page"{{ end }}>{{ .Title }}</a>
+    {{ end }}
+  {{ end }}
+</nav>

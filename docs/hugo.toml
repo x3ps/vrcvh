@@ -1,0 +1,29 @@
+baseURL = 'https://x3ps.dev/vrcvh/'
+title = 'VRCVH'
+defaultContentLanguage = 'en'
+defaultContentLanguageInSubdir = false
+disableDefaultSiteRedirect = true
+disableKinds = ['taxonomy', 'term', 'rss']
+
+[params]
+repository = 'https://github.com/x3ps/vrcvh'
+
+[languages.en]
+contentDir = 'content/en'
+locale = 'en'
+label = 'English'
+weight = 1
+
+[languages.ru]
+contentDir = 'content/ru'
+locale = 'ru'
+label = 'Русский'
+weight = 2
+disableKinds = ['taxonomy', 'term', 'rss', '404']
+
+[markup.tableOfContents]
+startLevel = 2
+endLevel = 3
+
+[markup.highlight]
+noClasses = false
