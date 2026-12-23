@@ -1,0 +1,31 @@
+{
+	# Do not include request URIs in error logs.
+	log default {
+		exclude http.log.error http.log.access
+	}
+}
+
+video.example.org {
+	@resolve {
+		method POST
+		path /api/v1/resolve
+	}
+	@stream {
+		method GET HEAD
+		path /stream/*
+	}
+	handle @resolve {
+		reverse_proxy 127.0.0.1:17654 {
+			flush_interval -1
+		}
+	}
+	handle @stream {
+		reverse_proxy 127.0.0.1:17654 {
+			header_up -Authorization
+			flush_interval -1
+		}
+	}
+	handle {
+		respond 404
+	}
+}

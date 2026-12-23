@@ -1,0 +1,29 @@
+services:
+  vrcvh:
+    image: vrcvh:local
+    user: "10001:10001"
+    network_mode: host
+    environment:
+      VRCVH_TOKEN: "${VRCVH_TOKEN:?set VRCVH_TOKEN}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=256m,mode=1777
+    volumes:
+      - media-data:/var/lib/vrcvh
+      - media-cache:/var/cache/vrcvh
+      - media-temp:/var/tmp/vrcvh
+      - media-key:/run/vrcvh-key
+    healthcheck:
+      test: [CMD, curl, -fsS, http://127.0.0.1:17654/healthz]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    stop_grace_period: 20s
+    restart: unless-stopped
+volumes:
+  media-data: {}
+  media-cache: {}
+  media-temp: {}
+  media-key: {}
