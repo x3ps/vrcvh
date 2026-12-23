@@ -1,0 +1,1 @@
+{"mcpServers":{"gopls":{"command":"nix","args":["develop","--no-update-lock-file",".","-c","gopls","mcp"]}}}

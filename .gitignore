@@ -1,0 +1,16 @@
+/data/
+/temp/
+/cache/
+/secrets/
+/config.toml
+/bin/
+/internal/installer/assets/*.exe
+*.db
+*.db-*
+*.sqlite*
+*.key
+.env
+*.token
+/docs/public/
+/docs/resources/_gen/
+/docs/.hugo_build.lock
