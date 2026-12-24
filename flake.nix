@@ -51,5 +51,7 @@
             ];
           GOTOOLCHAIN = "local";
         }; });
+
+      nixosModules.default = import ./packaging/nixos-module.nix { inherit self; };
     };
 }
