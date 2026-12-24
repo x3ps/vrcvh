@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"vrcvh/internal/bandwidth"
+	"vrcvh/internal/demand"
 	"vrcvh/internal/settings"
 )
 
@@ -20,6 +21,63 @@ func bandwidthFixture(t *testing.T, root map[string]any) *bandwidth.Manager {
 	m := bandwidth.New(values)
 	t.Cleanup(m.Close)
 	return m
+}
+
+func TestBandwidthPermitWake(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := bandwidthFixture(t, map[string]any{"download": map[string]any{"concurrent": int64(2), "connections_per_video": int64(1)}})
+		acquire := func(stream string) func() {
+			release, err := m.Acquire(t.Context(), bandwidth.Flow{Stream: stream})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return release
+		}
+		defer acquire("a")()
+		c := acquire("c")
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 64)
+		for range 64 {
+			go func() { _, err := m.Acquire(ctx, bandwidth.Flow{Stream: "a"}); done <- err }()
+		}
+		synctest.Wait()
+		b := make(chan func(), 1)
+		go func() { b <- acquire("b") }()
+		synctest.Wait()
+		if len(b)+len(done) != 0 {
+			t.Fatal("limits exceeded")
+		}
+		c()
+		synctest.Wait()
+		if len(b) != 1 || len(done) != 0 {
+			t.Fatal("unrelated stream blocked")
+		}
+		defer (<-b)()
+		cancel()
+		for range 64 {
+			if err := <-done; err != context.Canceled {
+				t.Fatal(err)
+			}
+		}
+	})
+}
+
+func TestBandwidthPromotePartial(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := bandwidthFixture(t, map[string]any{"bandwidth": map[string]any{"download": "8Kbps", "burst": "1s"}})
+		promote := make(chan struct{})
+		ctx := demand.WithPromotion(t.Context(), promote)
+		done := make(chan error, 1)
+		start := time.Now()
+		go func() { done <- m.Wait(ctx, bandwidth.Flow{Background: true, Auto: true}, 1500) }()
+		synctest.Wait()
+		m.Pause(true)
+		close(promote)
+		if err := <-done; err != nil || time.Since(start) != 500*time.Millisecond || m.Stats().DownloadBytes != 1500 {
+			t.Fatal(err, time.Since(start), m.Stats())
+		}
+	})
 }
 
 func TestBandwidthHierarchy(t *testing.T) {
@@ -103,6 +161,139 @@ func TestBandwidthFairnessAndPriority(t *testing.T) {
 				t.Fatalf("priority: got %s want %s", got, expected)
 			}
 		}
+	})
+}
+
+func TestBandwidthSeekStorm(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := bandwidthFixture(t, map[string]any{"bandwidth": map[string]any{"download": "8Kbps", "burst": "1s"}})
+		start := time.Now()
+		if err := m.Wait(t.Context(), bandwidth.Flow{Seek: true}, 1000); err != nil || !time.Now().Equal(start) {
+			t.Fatalf("first seek delayed or rejected: %s, %v", time.Since(start), err)
+		}
+		// The rate only allows ten full seek requests per second. Ordinary
+		// viewers and speculative reads must progress before the burst ends.
+		readers := make(chan error, 4)
+		for _, f := range []bandwidth.Flow{
+			{Stream: "scrubbing"}, {Stream: "watching"},
+			{Stream: "ahead", Background: true, Seek: true}, {Stream: "auto", Background: true, Auto: true},
+		} {
+			n := 40
+			if f.Background {
+				n = 1
+			}
+			go func() { readers <- m.Wait(t.Context(), f, n) }()
+		}
+		synctest.Wait()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		const events = 120
+		seeks := make(chan error, events)
+		for i := 1; i <= events; i++ {
+			go func() { seeks <- m.Wait(ctx, bandwidth.Flow{Stream: "scrubbing", Seek: true}, 100) }()
+			time.Sleep(time.Until(start.Add(time.Duration(i) * time.Second / events)))
+		}
+		synctest.Wait()
+		if len(readers) != cap(readers) {
+			t.Fatalf("seek storm starved %d readers", cap(readers)-len(readers))
+		}
+		for range cap(readers) {
+			if err := <-readers; err != nil {
+				t.Fatal(err)
+			}
+		}
+		cancel()
+		completed := 0
+		for range events {
+			err := <-seeks
+			if err == nil {
+				completed++
+			} else if !errors.Is(err, context.Canceled) {
+				t.Fatal(err)
+			}
+		}
+		stats := m.Stats()
+		if completed < 5 || stats.DownloadBytes != int64(1082+100*completed) || stats.DownloadBytes > 2000 || stats.BackgroundBytes != 2 {
+			t.Fatalf("seek share or rate cap violated: completed=%d stats=%+v", completed, stats)
+		}
+		if elapsed := time.Since(start); elapsed != time.Second {
+			t.Fatalf("cancellation took %v", elapsed-time.Second)
+		}
+	})
+}
+
+func TestBandwidthSaturatedConnections(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := bandwidthFixture(t, map[string]any{
+			"download": map[string]any{"concurrent": int64(2), "connections_per_video": int64(1)},
+		})
+		seek := bandwidth.Flow{Stream: "a", Seek: true}
+		hold, err := m.Acquire(t.Context(), seek)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hold()
+		type result struct {
+			release func()
+			err     error
+			seek    bool
+		}
+		const burst = 120
+		done := make(chan result, burst+1)
+		enqueue := func(f bandwidth.Flow) {
+			go func() {
+				release, err := m.Acquire(t.Context(), f)
+				done <- result{release, err, f.Seek}
+			}()
+		}
+		for range burst {
+			enqueue(seek)
+		}
+		synctest.Wait()
+		enqueue(bandwidth.Flow{Stream: "a"})
+		synctest.Wait()
+		if len(done) != 0 {
+			t.Fatal("parallel requests bypassed the per-video limit")
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		other, err := m.Acquire(ctx, bandwidth.Flow{Stream: "b", Seek: true})
+		if err != nil {
+			t.Fatalf("blocked stream monopolized the seek queue: %v", err)
+		}
+		defer other()
+		if err := m.Wait(ctx, seek, 100); err != nil {
+			t.Fatalf("could not finish the active transfer: %v", err)
+		}
+		hold()
+		for i := range burst + 1 {
+			r := <-done
+			if r.err != nil {
+				t.Fatal(r.err)
+			}
+			if r.seek {
+				r.release()
+				continue
+			}
+			defer r.release()
+			if i == 0 || i >= burst/2 {
+				t.Fatalf("ordinary connection at position %d: missing seek priority or starvation", i)
+			}
+			// Close while both admitted requests and overflow callers are
+			// blocked. Neither should need a connection release to wake up.
+			m.Close()
+			synctest.Wait()
+			if len(done) != burst-i {
+				t.Fatalf("%d waiters still blocked after close", burst-i-len(done))
+			}
+			for range burst - i {
+				if r := <-done; !errors.Is(r.err, context.Canceled) {
+					t.Fatalf("queued acquire after close: %v", r.err)
+				}
+			}
+			return
+		}
+		t.Fatal("ordinary connection never granted")
 	})
 }
 

@@ -5,9 +5,11 @@ package bandwidth
 import (
 	"container/list"
 	"context"
+	"slices"
 	"sync"
 	"time"
 
+	"vrcvh/internal/demand"
 	"vrcvh/internal/settings"
 )
 
@@ -43,15 +45,41 @@ type streamQueue struct {
 	requests []*request
 }
 
+// Bound scheduler work independently for each resource and priority. A burst
+// of connection requests must never prevent an existing reader from paying
+// for bytes and releasing its connection.
+const queueLimit = 64
+
+type priorityQueue struct {
+	streams list.List
+	slots   chan struct{}
+	skipped int
+}
+
+type scheduler [4]priorityQueue
+
+func (s *scheduler) empty() bool {
+	for i := range s {
+		if s[i].streams.Len() != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 type Manager struct {
 	values           *settings.Values
 	mu               sync.Mutex
 	closed, paused   bool
+	shutdown         chan struct{}
+	permitChanged    chan struct{}
 	connections      map[string]int64
 	buckets          map[key]*bucket
 	sources, proxies map[string]int64
 	sweep            time.Time
-	queues           [4]list.List
+	permits          scheduler
+	downloads        scheduler
+	uploads          scheduler
 	timer            *time.Timer
 	meter            meter
 }
@@ -59,6 +87,7 @@ type Manager struct {
 func New(values *settings.Values) *Manager {
 	return &Manager{
 		values:      values,
+		shutdown:    make(chan struct{}),
 		connections: make(map[string]int64),
 		buckets:     make(map[key]*bucket),
 		sources:     namedRates(values.Get("bandwidth.sources")),
@@ -77,25 +106,42 @@ func (m *Manager) Pause(pause bool) {
 	defer m.mu.Unlock()
 	m.paused = pause
 	if !pause {
-		m.dispatch()
+		now := time.Now()
+		m.dispatch(now, &m.permits)
+		m.wakePermits()
+		m.dispatch(now, &m.downloads)
+		m.dispatch(now, &m.uploads)
+	}
+}
+
+func (m *Manager) wakePermits() {
+	if m.permitChanged != nil {
+		close(m.permitChanged)
+		m.permitChanged = nil
 	}
 }
 
 func (m *Manager) Close() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed {
+		return
+	}
+	close(m.shutdown)
 	m.closed = true
 	if m.timer != nil {
 		m.timer.Stop()
 	}
-	for i := range m.queues {
-		q := &m.queues[i]
-		for el := q.Front(); el != nil; el = el.Next() {
-			for _, req := range el.Value.(*streamQueue).requests {
-				req.done <- context.Canceled
+	for _, s := range []*scheduler{&m.permits, &m.downloads, &m.uploads} {
+		for i := range s {
+			q := &s[i].streams
+			for el := q.Front(); el != nil; el = el.Next() {
+				for _, req := range el.Value.(*streamQueue).requests {
+					req.done <- context.Canceled
+				}
 			}
+			q.Init()
 		}
-		q.Init()
 	}
 }
 
@@ -115,9 +161,10 @@ func (m *Manager) Acquire(ctx context.Context, flow Flow) (func(), error) {
 		if m.connections[flow.Stream] == 0 {
 			delete(m.connections, flow.Stream)
 		}
-		if m.timer != nil {
-			m.dispatch()
+		if !m.permits.empty() {
+			m.dispatch(time.Now(), &m.permits)
 		}
+		m.wakePermits()
 	}), nil
 }
 
@@ -161,52 +208,140 @@ func (m *Manager) wait(r request) error {
 		m.mu.Unlock()
 		return context.Canceled
 	}
-	// The common case (including unlimited traffic) needs no scheduler,
-	// timers or channel. Queue only behind equal or higher priority work.
-	p := r.flow.priority()
-	queued := false
-	for i := 0; i <= p; i++ {
-		queued = queued || m.queues[i].Len() != 0
+	s := &m.downloads
+	if r.connection {
+		s = &m.permits
+	} else if r.flow.Upload {
+		s = &m.uploads
 	}
-	if !queued && m.grant(time.Now(), &r, r.size) && r.remaining == 0 {
+	var promote <-chan struct{}
+	if r.flow.Background {
+		promote = demand.Promotion(r.ctx)
+		if r.promoted(promote) {
+			promote = nil
+		}
+	}
+	// The uncontended path needs neither a channel nor a timer. Even a
+	// seek must respect a pending ordinary turn under sustained contention.
+	if s.empty() && m.grant(time.Now(), &r, r.size) && r.remaining == 0 {
 		m.mu.Unlock()
 		return nil
 	}
-	return m.enqueue(r, p, queued)
+	return m.enqueue(s, r, promote)
+}
+
+func (r *request) promoted(ready <-chan struct{}) bool {
+	select {
+	case <-ready:
+		r.flow.Background, r.flow.Auto, r.flow.Seek = false, false, false
+		return true
+	default:
+		return false
+	}
 }
 
 // Keep requests that complete immediately on the caller's stack.
-func (m *Manager) enqueue(r request, p int, queued bool) error {
-	q := &m.queues[p]
-	var c *streamQueue
-	for el := q.Front(); el != nil; el = el.Next() {
-		if candidate := el.Value.(*streamQueue); candidate.stream == r.flow.Stream {
-			c = candidate
-			break
+func (m *Manager) enqueue(s *scheduler, r request, promote <-chan struct{}) error {
+	for {
+		if m.closed || r.ctx.Err() != nil {
+			m.mu.Unlock()
+			if err := r.ctx.Err(); err != nil {
+				return err
+			}
+			return context.Canceled
+		}
+		if promote != nil && r.promoted(promote) {
+			promote = nil
+		}
+		q := &s[r.flow.priority()]
+		if q.slots == nil {
+			q.slots = make(chan struct{}, queueLimit)
+		}
+		select {
+		case q.slots <- struct{}{}:
+		default:
+			// An entire class may be waiting on one stream's cap.
+			now := time.Now()
+			m.dispatch(now, s)
+			if m.grant(now, &r, r.size) && r.remaining == 0 {
+				m.mu.Unlock()
+				return nil
+			}
+			var changed <-chan struct{}
+			if r.connection {
+				if m.permitChanged == nil {
+					m.permitChanged = make(chan struct{})
+				}
+				changed = m.permitChanged
+			}
+			m.mu.Unlock()
+			select {
+			case q.slots <- struct{}{}:
+				m.mu.Lock()
+				if m.closed || r.ctx.Err() != nil {
+					<-q.slots
+					continue
+				}
+				if promote != nil && r.promoted(promote) {
+					promote = nil
+					<-q.slots
+					continue
+				}
+			case <-changed:
+				m.mu.Lock()
+				continue
+			case <-promote:
+				m.mu.Lock()
+				continue
+			case <-r.ctx.Done():
+				return r.ctx.Err()
+			case <-m.shutdown:
+				return context.Canceled
+			}
+		}
+		el := q.streams.Front()
+		for el != nil && el.Value.(*streamQueue).stream != r.flow.Stream {
+			el = el.Next()
+		}
+		if el == nil {
+			el = q.streams.PushBack(&streamQueue{stream: r.flow.Stream})
+		}
+		c := el.Value.(*streamQueue)
+		if r.done == nil {
+			r.done = make(chan error, 1)
+		}
+		c.requests = append(c.requests, &r)
+		m.dispatch(time.Now(), s)
+		m.mu.Unlock()
+		select {
+		case err := <-r.done:
+			<-q.slots
+			return err
+		case <-r.ctx.Done():
+		case <-promote:
+		}
+		// A grant wins over cancellation or promotion. Otherwise re-admit
+		// the same request, preserving both its paid bytes and meter size.
+		m.mu.Lock()
+		<-q.slots
+		select {
+		case err := <-r.done:
+			m.mu.Unlock()
+			return err
+		default:
+			q.remove(el, slices.Index(c.requests, &r))
 		}
 	}
-	if c == nil {
-		c = &streamQueue{stream: r.flow.Stream}
-		q.PushBack(c)
-	}
-	r.done = make(chan error, 1)
-	c.requests = append(c.requests, &r)
-	if queued {
-		m.dispatch()
-	} else {
-		m.schedule()
-	}
-	m.mu.Unlock()
-	select {
-	case err := <-r.done:
-		return err
-	case <-r.ctx.Done():
-		// Serialize cancellation and a concurrent grant: a granted permit must
-		// always reach the caller, which owns its release.
-		m.mu.Lock()
-		m.dispatch()
-		m.mu.Unlock()
-		return <-r.done
+}
+
+func (q *priorityQueue) remove(el *list.Element, i int) {
+	c := el.Value.(*streamQueue)
+	c.requests = slices.Delete(c.requests, i, i+1)
+	if len(c.requests) == 0 {
+		q.streams.Remove(el)
+		if q.streams.Len() == 0 {
+			q.skipped = 0
+		}
 	}
 }
 
@@ -217,56 +352,73 @@ func (m *Manager) schedule() {
 			m.mu.Lock()
 			defer m.mu.Unlock()
 			m.timer = nil
-			m.dispatch()
+			now := time.Now()
+			m.dispatch(now, &m.downloads)
+			m.dispatch(now, &m.uploads)
 		})
 	}
 }
 
-func (m *Manager) dispatch() {
-	now := time.Now()
-	for i := range m.queues {
-		q := &m.queues[i]
-		for {
-			progress := false
-			for el, left := q.Front(), q.Len(); left > 0; left-- {
-				next := el.Next()
-				c := el.Value.(*streamQueue)
-				requests := c.requests
-				c.requests = requests[:0]
-				granted := false
-				for _, r := range requests {
-					if err := r.ctx.Err(); err != nil {
-						r.done <- err
-						continue
-					}
-					quantum := 32 << 10
-					if q.Len() == 1 {
-						quantum = r.remaining
-					}
-					if !granted && m.grant(now, r, quantum) {
-						granted, progress = true, true
-						if r.remaining == 0 {
-							r.done <- nil
-							continue
-						}
-					}
-					c.requests = append(c.requests, r)
-				}
-				clear(requests[len(c.requests):])
-				if len(c.requests) == 0 {
-					q.Remove(el)
-				} else if granted {
-					q.MoveToBack(el)
-				}
-				el = next
-			}
-			if !progress || q.Len() == 0 {
-				break
+// Give seeks the first three turns, then let ordinary playback through.
+// Lower classes get occasional turns even with continuous foreground work.
+// Count successful grants, not polls: a busy connection or empty token
+// bucket must not consume a turn.
+func (m *Manager) dispatch(now time.Time, s *scheduler) {
+	if s.empty() {
+		return
+	}
+	limits := [4]int{0, 3, 15, 31}
+	for {
+		order := [4]int{0, 1, 2, 3}
+		for i := 1; i < len(s); i++ {
+			if s[i].skipped >= limits[i] {
+				copy(order[1:i+1], order[:i])
+				order[0] = i
 			}
 		}
-		// Pause(false), cancellation and shutdown wake paused work directly.
-		if q.Len() > 0 && !(m.paused && i >= 2) {
-			m.schedule()
+		progress, waiting := false, false
+		for _, i := range order {
+			q := &s[i]
+			if q.streams.Len() == 0 || m.paused && i >= 2 {
+				continue
+			}
+			if !m.turn(now, q) {
+				waiting = true
+				continue
+			}
+			q.skipped = 0
+			for j := 1; j < len(s); j++ {
+				if j != i && s[j].streams.Len() != 0 && !(m.paused && j >= 2) {
+					s[j].skipped = min(s[j].skipped+1, limits[j])
+				}
+			}
+			progress = true
+			break
+		}
+		if !progress {
+			// Release and resume wake connection and paused queues directly.
+			if waiting && s != &m.permits {
+				m.schedule()
+			}
+			return
 		}
 	}
+}
+
+func (m *Manager) turn(now time.Time, q *priorityQueue) bool {
+	for el := q.streams.Front(); el != nil; el = el.Next() {
+		c := el.Value.(*streamQueue)
+		for i, r := range c.requests {
+			if r.ctx.Err() != nil || !m.grant(now, r, 32<<10) {
+				continue
+			}
+			q.streams.MoveToBack(el)
+			if r.remaining == 0 {
+				q.remove(el, i)
+				r.done <- nil
+			}
+			return true
+		}
+	}
+	return false
 }
