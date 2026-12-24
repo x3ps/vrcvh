@@ -156,6 +156,35 @@ func TestCacheLRU(t *testing.T) {
 		t.Fatal("temporary pin")
 	}
 }
+func TestCacheSegmentReservations(t *testing.T) {
+	l, c := fixture(t)
+	var err error
+	c.Settings, err = settings.New(map[string]any{"cache": map[string]any{"min_free_space": "0", "max_size": "16B"}})
+	check(t, err)
+	l, err = New(l.db, c)
+	check(t, err)
+	v := video("result")
+	v.Pinned = true
+	path := stage(t, l, v)
+	check(t, l.ReserveFor(v.ID, 4))
+	check(t, l.ReserveFor("segments", 8))
+	check(t, l.Publish(v.ID, path, 4))
+	l.ReleaseBytes("segments", 3)
+	check(t, l.ReserveFor("audio", 7))
+	if !errors.Is(l.Reserve(1), full) {
+		t.Fatal("publication or retry released live segments")
+	}
+	l.ReleaseBytes("segments", 5)
+	check(t, l.Reserve(5))
+	if !errors.Is(l.Reserve(6), full) {
+		t.Fatal("other owner lost its charge")
+	}
+	l.Release("audio")
+	check(t, l.Reserve(12))
+	if !errors.Is(l.Reserve(13), full) {
+		t.Fatal("ready bytes lost")
+	}
+}
 func TestCacheTTL(t *testing.T) {
 	l, _ := fixture(t)
 	for _, id := range []string{"primary", "secondary", "partial"} {

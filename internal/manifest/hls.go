@@ -12,14 +12,16 @@ import (
 )
 
 // A target is a preference, not permission to exceed either policy ceiling.
-func (s *Stream) choose(variants []track, target int) int {
+func (s *Stream) choose(variants []track, target int, reserved int64) int {
 	if target <= 0 {
 		target = 1080
 	}
 	best := -1
 	var score int
 	for i, t := range variants {
-		if t.height < 0 || t.height > 65536 || t.width < 0 || t.width > 65536 || t.bandwidth < 0 || s.o.MaxBitrate > 0 && int64(t.bandwidth) > s.o.MaxBitrate || s.o.MaxHeight > 0 && t.height > s.o.MaxHeight {
+		if t.excluded || t.height < 0 || t.height > 65536 || t.width < 0 || t.width > 65536 || t.bandwidth < 0 ||
+			s.o.MaxBitrate > 0 && int64(t.bandwidth) > s.o.MaxBitrate-reserved ||
+			s.o.MaxHeight > 0 && t.height > s.o.MaxHeight || !t.audio && t.height > 0 && t.height < s.o.MinHeight {
 			continue
 		}
 		distance := target - t.height
@@ -62,6 +64,14 @@ func (s *Stream) hls(body []byte, base string) ([]track, error) {
 	for i, v := range master.Variants {
 		t := &variants[i]
 		t.bandwidth = v.Bandwidth
+		if v.FrameRate != nil && (*v.FrameRate < 0 || math.IsNaN(*v.FrameRate) || s.o.MaxFPS > 0 && *v.FrameRate > s.o.MaxFPS) {
+			t.excluded = true
+		}
+		for _, codec := range v.Codecs {
+			if s.o.AllowsCodec != nil && !s.o.AllowsCodec(codec) {
+				t.excluded = true
+			}
+		}
 		if v.Resolution != "" {
 			w, h, ok := strings.Cut(v.Resolution, "x")
 			if !ok {
@@ -77,7 +87,28 @@ func (s *Stream) hls(body []byte, base string) ([]track, error) {
 			}
 		}
 	}
-	best := s.choose(variants, s.o.Height)
+	// gohlslib does not expose VIDEO-RANGE on variants.
+	if !s.o.HDR && bytes.Contains(body, []byte("VIDEO-RANGE=")) {
+		i := 0
+		for line := range bytes.Lines(body) {
+			attr, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("#EXT-X-STREAM-INF:"))
+			if !ok {
+				continue
+			}
+			var fields primitives.Attributes
+			if i >= len(variants) || fields.Unmarshal(string(attr)) != nil {
+				return nil, unsupported
+			}
+			if value := fields["VIDEO-RANGE"]; value != "" && value != "SDR" {
+				variants[i].excluded = true
+			}
+			i++
+		}
+		if i != len(variants) {
+			return nil, unsupported
+		}
+	}
+	best := s.choose(variants, s.o.Height, 0)
 	if best < 0 {
 		return nil, incompatible
 	}
@@ -114,7 +145,7 @@ func (s *Stream) hls(body []byte, base string) ([]track, error) {
 	group := master.Variants[best].Audio
 	var tracks []track
 	if s.o.Adaptive && !main.live && main.height > 480 {
-		low := s.choose(variants, 480)
+		low := s.choose(variants, 480, 0)
 		if low >= 0 && variants[low].height < main.height && master.Variants[low].Audio == group {
 			if start, err := video(low); err == nil && aligned(main, start) {
 				tracks = append(tracks, start)

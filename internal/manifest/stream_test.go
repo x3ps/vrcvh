@@ -186,6 +186,59 @@ secret-over.m3u8
 	}
 }
 
+func TestMasterPlaybackLimits(t *testing.T) {
+	const master = `#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=600000,RESOLUTION=640x360
+low.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1280x720,FRAME-RATE=60
+fast.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1280x720,VIDEO-RANGE=PQ
+hdr.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1280x720,CODECS="av01.0.08M.08"
+av1.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1920x1080
+high.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=960x540,FRAME-RATE=30,VIDEO-RANGE=SDR
+allowed.m3u8
+`
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/allowed.m3u8" {
+			t.Error("selected forbidden variant", r.URL.Path)
+		}
+		fmt.Fprint(w, "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\ns.ts\n#EXT-X-ENDLIST\n")
+	}))
+	defer origin.Close()
+	stream, err := New(t.Context(), Options{Dir: t.TempDir(), Client: origin.Client(), Adaptive: true, Height: 720, MinHeight: 480, MaxHeight: 720, MaxFPS: 30,
+		AllowsCodec: func(raw string) bool { return !strings.HasPrefix(raw, "av01") },
+		Format:      resolver.Format{Protocol: "m3u8", URL: origin.URL, Manifest: []byte(master)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	if len(stream.windows) != 1 {
+		t.Fatal("adaptive startup went below profile minimum")
+	}
+}
+
+func TestDASHCombinedBudget(t *testing.T) {
+	doc := `<MPD mediaPresentationDuration="PT1S"><Period>
+<AdaptationSet contentType="video"><SegmentTemplate duration="1" media="$RepresentationID$.m4s"/>
+<Representation id="high" height="1080" bandwidth="950000"/>
+<Representation id="fast" height="1080" bandwidth="800000" frameRate="60000/1001"/>
+<Representation id="low" height="720" bandwidth="800000" frameRate="30000/1001"/></AdaptationSet>
+<AdaptationSet contentType="audio"><SegmentTemplate duration="1" media="$RepresentationID$.m4s"/>
+<Representation id="large" bandwidth="256000"/><Representation id="small" bandwidth="128000"/></AdaptationSet>
+</Period></MPD>`
+	s, err := New(t.Context(), Options{Dir: t.TempDir(), Client: http.DefaultClient, MaxBitrate: 1000000, MaxFPS: 30, Format: resolver.Format{URL: "https://example.org/main.mpd", Protocol: "dash", Manifest: []byte(doc)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if !strings.HasSuffix(s.windows[0].items[0].data.uri, "/low.m4s") || !strings.HasSuffix(s.windows[1].items[0].data.uri, "/small.m4s") {
+		t.Fatal("DASH pair exceeded combined budget or frame rate")
+	}
+}
+
 func TestRejectUnsafeManifests(t *testing.T) {
 	for _, tc := range []struct{ protocol, body string }{
 		{"dash", `<MPD><Period><AdaptationSet><ContentProtection/><Representation/></AdaptationSet></Period></MPD>`},
@@ -218,12 +271,19 @@ func TestDASHBaseAndTimeline(t *testing.T) {
 	}
 }
 
-func TestDASHSegmentBase(t *testing.T) {
+const segmentBaseMPD = `<MPD><Period><AdaptationSet><Representation><BaseURL>file.mp4</BaseURL><SegmentBase indexRange="12-55"><Initialization range="0-11"/></SegmentBase></Representation></AdaptationSet></Period></MPD>`
+
+func segmentBaseIndex() []byte {
 	buf := make([]byte, 44)
 	copy(buf[4:], "sidx")
 	for i, n := range map[int]uint32{0: 44, 16: 100, 24: 6, 28: 1, 32: 16, 36: 200} {
 		binary.BigEndian.PutUint32(buf[i:], n)
 	}
+	return buf
+}
+
+func TestDASHSegmentBase(t *testing.T) {
+	buf := segmentBaseIndex()
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Header.Get("Range") {
 		case "bytes=12-55":
@@ -240,8 +300,7 @@ func TestDASHSegmentBase(t *testing.T) {
 		}
 	}))
 	defer origin.Close()
-	doc := `<MPD><Period><AdaptationSet><Representation><BaseURL>file.mp4</BaseURL><SegmentBase indexRange="12-55"><Initialization range="0-11"/></SegmentBase></Representation></AdaptationSet></Period></MPD>`
-	s, err := New(t.Context(), Options{Dir: t.TempDir(), Client: origin.Client(), Format: resolver.Format{URL: origin.URL + "/main.mpd", Protocol: "dash", Manifest: []byte(doc)}})
+	s, err := New(t.Context(), Options{Dir: t.TempDir(), Client: origin.Client(), Format: resolver.Format{URL: origin.URL + "/main.mpd", Protocol: "dash", Manifest: []byte(segmentBaseMPD)}})
 	if err != nil {
 		t.Fatal(err)
 	}

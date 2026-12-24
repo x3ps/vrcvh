@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"vrcvh/internal/api"
+	"vrcvh/internal/observe"
 	"vrcvh/internal/resolver"
 	"vrcvh/internal/settings"
 )
@@ -37,15 +38,18 @@ var (
 )
 
 type Options struct {
-	Dir               string
-	Client            *http.Client
-	Format            resolver.Format
-	Height, MaxHeight int
-	MaxBitrate        int64
-	Adaptive          bool
-	Settings          *settings.Values
-	Reserve           func(int64) error
-	Release           func(int64)
+	Dir                          string
+	Client                       *http.Client
+	Format                       resolver.Format
+	Height, MinHeight, MaxHeight int
+	MaxFPS                       float64
+	HDR                          bool
+	AllowsCodec                  func(string) bool
+	MaxBitrate                   int64
+	Adaptive                     bool
+	Settings                     *settings.Values
+	Reserve                      func(int64) error
+	Release                      func(int64)
 }
 
 type resource struct {
@@ -62,6 +66,7 @@ type segment struct {
 
 type track struct {
 	audio, live               bool
+	excluded                  bool
 	width, height, bandwidth  int
 	sequence, discontinuities int64
 	target                    time.Duration
@@ -87,6 +92,7 @@ type Stream struct {
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
 	live      bool
+	height    int
 	mode      string
 	duration  time.Duration
 	limit     int64
@@ -124,6 +130,11 @@ func New(ctx context.Context, o Options) (*Stream, error) {
 		return nil, err
 	}
 	s.live = tracks[0].live
+	for _, track := range tracks {
+		if !track.audio {
+			s.height = max(s.height, track.height)
+		}
+	}
 	if !s.live || s.mode != "memory" {
 		if o.Dir == "" || os.MkdirAll(o.Dir, 0700) != nil {
 			cancel()
@@ -148,6 +159,7 @@ func New(ctx context.Context, o Options) (*Stream, error) {
 }
 
 func (s *Stream) Live() bool    { return s.live }
+func (s *Stream) Height() int   { return s.height }
 func (s *Stream) Index() string { return "master.m3u8" }
 func (s *Stream) Usage() int64  { s.mu.Lock(); defer s.mu.Unlock(); return s.used }
 func (s *Stream) Close() error {
@@ -489,14 +501,18 @@ func (s *Stream) Serve(w http.ResponseWriter, r *http.Request, name string) erro
 		s.wg.Done()
 	}()
 	if v.size == 0 {
+		waited := observe.NetworkWait(r.Context())
 		done := s.start(v)
 		s.mu.Unlock()
 		select {
 		case <-r.Context().Done():
+			waited()
 			return r.Context().Err()
 		case <-s.ctx.Done():
+			waited()
 			return gone
 		case <-done:
+			waited()
 		}
 		s.mu.Lock()
 		if v.size == 0 {
@@ -507,6 +523,7 @@ func (s *Stream) Serve(w http.ResponseWriter, r *http.Request, name string) erro
 	}
 	data, path := v.data, v.path
 	s.mu.Unlock()
+	observe.CacheRead(r.Context())
 	switch {
 	case strings.HasSuffix(name, ".ts"):
 		w.Header().Set("Content-Type", "video/mp2t")

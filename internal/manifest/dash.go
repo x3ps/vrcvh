@@ -32,13 +32,18 @@ type adaptation struct {
 }
 type representation struct {
 	addressing
-	ID      string `xml:"id,attr"`
-	Content string `xml:"contentType,attr"`
-	Mime    string `xml:"mimeType,attr"`
-	Codecs  string `xml:"codecs,attr"`
-	Width   int    `xml:"width,attr"`
-	Height  int    `xml:"height,attr"`
-	Rate    int    `xml:"bandwidth,attr"`
+	ID         string `xml:"id,attr"`
+	Content    string `xml:"contentType,attr"`
+	Mime       string `xml:"mimeType,attr"`
+	Codecs     string `xml:"codecs,attr"`
+	Width      int    `xml:"width,attr"`
+	Height     int    `xml:"height,attr"`
+	Rate       int    `xml:"bandwidth,attr"`
+	FPS        string `xml:"frameRate,attr"`
+	Properties []struct {
+		Scheme string `xml:"schemeIdUri,attr"`
+		Value  string `xml:"value,attr"`
+	} `xml:"EssentialProperty"`
 }
 type addressing struct {
 	Base     string   `xml:"BaseURL"`
@@ -270,6 +275,34 @@ func (s *Stream) dash(body []byte, base string) ([]track, error) {
 	return tracks, nil
 }
 
+func (r representation) hdr() bool {
+	for _, prop := range r.Properties {
+		if strings.Contains(prop.Scheme, "TransferCharacteristics") && (prop.Value == "16" || prop.Value == "18") {
+			return true
+		}
+	}
+	return false
+}
+
+func frameRate(raw string) float64 {
+	if raw == "" {
+		return 0
+	}
+	n, d, fraction := strings.Cut(raw, "/")
+	num, err := strconv.ParseUint(n, 10, 32)
+	if err != nil {
+		return -1
+	}
+	if !fraction {
+		return float64(num)
+	}
+	den, err := strconv.ParseUint(d, 10, 32)
+	if err != nil || den == 0 {
+		return -1
+	}
+	return float64(num) / float64(den)
+}
+
 func (s *Stream) period(p period, base string, tm timing, budget, count *int) ([]track, error) {
 	var video, audio []rendition
 	for _, set := range p.Sets {
@@ -319,22 +352,43 @@ func (s *Stream) period(p period, base string, tm timing, budget, count *int) ([
 					kind = "video"
 				}
 			}
+			for c := range strings.SplitSeq(codecs, ",") {
+				if s.o.AllowsCodec != nil && !s.o.AllowsCodec(strings.TrimSpace(c)) {
+					r.excluded = true
+				}
+			}
 			switch kind {
 			case "audio":
 				r.audio = true
 				audio = append(audio, r)
 			case "video":
+				fps := rep.FPS
+				if fps == "" {
+					fps = set.FPS
+				}
+				if rate := frameRate(fps); rate < 0 || s.o.MaxFPS > 0 && rate > s.o.MaxFPS || !s.o.HDR && (rep.hdr() || set.hdr()) {
+					r.excluded = true
+				}
 				video = append(video, r)
 			}
 		}
 	}
 	var selected []track
+	var reserved int64
+	if len(audio) > 0 && s.o.Format.AudioCodec != "none" {
+		reserved = math.MaxInt64
+		for _, a := range audio {
+			if !a.excluded && a.bandwidth >= 0 {
+				reserved = min(reserved, int64(a.bandwidth))
+			}
+		}
+	}
 	load := func(rs []rendition, target int) (track, error) {
 		variants := make([]track, len(rs))
 		for i, r := range rs {
 			variants[i] = r.track
 		}
-		index := s.choose(variants, target)
+		index := s.choose(variants, target, reserved)
 		if index < 0 {
 			return track{}, incompatible
 		}
@@ -356,6 +410,10 @@ func (s *Stream) period(p period, base string, tm timing, budget, count *int) ([
 			}
 		}
 		selected = append(selected, t)
+	}
+	reserved = 0
+	for _, v := range selected {
+		reserved = max(reserved, int64(v.bandwidth))
 	}
 	if len(audio) > 0 && s.o.Format.AudioCodec != "none" {
 		a, err := load(audio, 0)

@@ -14,7 +14,19 @@ func (l *Library) ReserveFor(id string, n int64) error {
 	_, err := l.makeSpace(id, n, false, false)
 	return err
 }
-func (l *Library) Release(id string)                { l.mu.Lock(); delete(l.pending, id); l.mu.Unlock() }
+func (l *Library) Release(id string) { l.mu.Lock(); delete(l.pending, id); l.mu.Unlock() }
+
+// ReleaseBytes returns a discarded segment's charge, never committed media.
+func (l *Library) ReleaseBytes(id string, n int64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if n >= l.pending[id] {
+		delete(l.pending, id)
+	} else if n > 0 {
+		l.pending[id] -= n
+	}
+}
+
 func (l *Library) Prune(dry bool) ([]string, error) { return l.makeSpace("", 0, true, dry) }
 
 type victim struct {

@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"vrcvh/internal/retry"
 )
 
 func resolve(base, raw string) (string, error) {
@@ -36,7 +38,7 @@ func resolve(base, raw string) (string, error) {
 	return out, nil
 }
 
-func (s *Stream) request(ctx context.Context, v resource) (*http.Response, error) {
+func (s *Stream) request(ctx context.Context, v resource, a *retry.Attempt) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, v.uri, nil)
 	if err != nil {
 		return nil, unsupported
@@ -58,16 +60,35 @@ func (s *Stream) request(ctx context.Context, v resource) (*http.Response, error
 	}
 	resp, err := s.o.Client.Do(req)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if resp != nil {
+			return nil, upstream
+		} // redirect rejected by policy
+		return nil, retry.Transport(err, upstream)
+	}
+	switch resp.StatusCode {
+	case 429, 503:
+		a.After = retry.After(resp.Header.Get("Retry-After"))
+		fallthrough
+	case 502, 504:
+		resp.Body.Close()
+		return nil, retry.Interrupted
+	}
+	if enc := resp.Header.Values("Content-Encoding"); resp.Uncompressed || len(enc) > 1 || len(enc) == 1 && !strings.EqualFold(enc[0], "identity") {
+		resp.Body.Close()
 		return nil, upstream
 	}
-	if v.length > 0 {
+	ranges := resp.Header.Values("Content-Range")
+	if v.length > 0 && len(ranges) == 1 {
 		prefix := fmt.Sprintf("bytes %d-%d/", v.offset, v.offset+v.length-1)
 		total, ok := strings.CutPrefix(resp.Header.Get("Content-Range"), prefix)
 		size, err := strconv.ParseInt(total, 10, 64)
 		if ok && err == nil && size >= v.offset+v.length && resp.StatusCode == 206 && (resp.ContentLength < 0 || resp.ContentLength == v.length) {
 			return resp, nil
 		}
-	} else if resp.StatusCode == 200 {
+	} else if v.length == 0 && resp.StatusCode == 200 && len(ranges) == 0 {
 		return resp, nil
 	}
 	resp.Body.Close()
@@ -80,19 +101,41 @@ func (s *Stream) document(v resource) ([]byte, string, error) {
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
 	defer cancel()
-	r, err := s.request(ctx, v)
-	if err != nil {
-		return nil, "", err
-	}
-	defer r.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxManifest+1))
-	if err != nil || v.length > 0 && int64(len(body)) != v.length {
-		return nil, "", upstream
-	}
-	if len(body) > maxManifest {
-		return nil, "", unsupported
-	}
-	return body, r.Request.URL.String(), nil
+	var body []byte
+	var base string
+	err := retry.GET(ctx, upstream, func(a *retry.Attempt) error {
+		r, err := s.request(ctx, v, a)
+		if err != nil {
+			return err
+		}
+		defer r.Body.Close()
+		expected := r.ContentLength
+		if v.length > 0 {
+			expected = v.length
+		}
+		if expected > maxManifest {
+			return unsupported
+		}
+		data, err := io.ReadAll(io.LimitReader(r.Body, maxManifest+1))
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if len(data) > maxManifest {
+			return unsupported
+		}
+		if expected >= 0 && int64(len(data)) > expected {
+			return upstream
+		}
+		if err != nil {
+			return retry.Transport(err, upstream)
+		}
+		if int64(len(data)) < expected {
+			return retry.Interrupted
+		}
+		body, base = data, r.Request.URL.String()
+		return nil
+	})
+	return body, base, err
 }
 
 // All object state except an in-flight download's private buffer is protected
@@ -190,17 +233,7 @@ func (s *Stream) start(v *object) chan struct{} {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		var path string
-		var data []byte
-		var size int64
-		var err error
-		select {
-		case s.slots <- struct{}{}:
-			path, data, size, err = s.download(v)
-			<-s.slots
-		case <-s.ctx.Done():
-			err = gone
-		}
+		path, data, size, err := s.download(v)
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if err == nil {
@@ -241,6 +274,29 @@ func mediaPrefix(b []byte) bool {
 }
 
 func (s *Stream) download(v *object) (string, []byte, int64, error) {
+	ctx, cancel := context.WithTimeout(s.ctx, 2*time.Minute)
+	defer cancel()
+	var path string
+	var data []byte
+	var size int64
+	err := retry.GET(ctx, upstream, func(a *retry.Attempt) error {
+		select {
+		case s.slots <- struct{}{}:
+			defer func() { <-s.slots }()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		var err error
+		path, data, size, err = s.downloadOnce(ctx, v, a)
+		if err != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	})
+	return path, data, size, err
+}
+
+func (s *Stream) downloadOnce(ctx context.Context, v *object, a *retry.Attempt) (string, []byte, int64, error) {
 	limit := int64(maxSegment)
 	if s.live {
 		limit = min(limit, s.limit)
@@ -248,9 +304,7 @@ func (s *Stream) download(v *object) (string, []byte, int64, error) {
 	if v.length > limit {
 		return "", nil, 0, full
 	}
-	ctx, cancel := context.WithTimeout(s.ctx, 2*time.Minute)
-	defer cancel()
-	resp, err := s.request(ctx, v.resource)
+	resp, err := s.request(ctx, v.resource, a)
 	if err != nil {
 		return "", nil, 0, err
 	}
@@ -264,7 +318,10 @@ func (s *Stream) download(v *object) (string, []byte, int64, error) {
 	}
 	reader := bufio.NewReader(resp.Body)
 	head, err := reader.Peek(8)
-	if err != nil || !mediaPrefix(head) {
+	if err != nil && (err != io.EOF || int64(len(head)) < expected) {
+		return "", nil, 0, retry.Transport(err, upstream)
+	}
+	if !mediaPrefix(head) {
 		return "", nil, 0, unsupported
 	}
 	if s.live && s.mode == "memory" {
@@ -308,33 +365,34 @@ func (s *Stream) download(v *object) (string, []byte, int64, error) {
 		}
 	}()
 	var size int64
-	if expected > 0 {
-		size, err = io.Copy(file, io.LimitReader(reader, expected+1))
-		if err != nil || size != expected {
-			return "", nil, 0, upstream
-		}
-	} else {
-		var buf [64 << 10]byte
-		for {
-			n, err := reader.Read(buf[:])
-			if n > 0 {
-				size += int64(n)
-				if size > limit {
-					return "", nil, 0, full
-				}
+	var buf [64 << 10]byte
+	for {
+		n, err := reader.Read(buf[:])
+		if n > 0 {
+			size += int64(n)
+			if size > limit {
+				return "", nil, 0, full
+			}
+			if expected >= 0 && size > expected {
+				return "", nil, 0, upstream
+			}
+			if expected < 0 {
 				if err := reserve(int64(n)); err != nil {
 					return "", nil, 0, err
 				}
-				if _, err := file.Write(buf[:n]); err != nil {
-					return "", nil, 0, full
-				}
 			}
-			if err == io.EOF {
-				break
+			if _, err := file.Write(buf[:n]); err != nil {
+				return "", nil, 0, full
 			}
-			if err != nil {
-				return "", nil, 0, upstream
+		}
+		if err == io.EOF {
+			if size < expected {
+				return "", nil, 0, retry.Interrupted
 			}
+			break
+		}
+		if err != nil {
+			return "", nil, 0, retry.Transport(err, upstream)
 		}
 	}
 	if file.Close() != nil {
@@ -373,39 +431,36 @@ func readMemory(r io.Reader, expected, limit int64) ([]byte, error) {
 	}
 	b := make([]byte, n)
 	used := 0
+	var extra [1]byte
 	for {
-		count, err := io.ReadFull(r, b[used:])
-		used += count
-		if err == io.EOF || err == io.ErrUnexpectedEOF {
-			if expected <= 0 {
-				return b[:used], nil
+		dst := b[used:]
+		if len(dst) == 0 {
+			dst = extra[:]
+		}
+		count, err := r.Read(dst)
+		if used == len(b) && count > 0 {
+			if expected >= 0 {
+				memory.Add(-n)
+				return nil, upstream
 			}
-			break
+			larger := min(limit, n*2)
+			if larger <= n || !allocate(larger) {
+				memory.Add(-n)
+				return nil, full
+			}
+			next := make([]byte, larger)
+			copy(next, b)
+			memory.Add(-n)
+			b, n = next, larger
+			b[used] = extra[0]
+		}
+		used += count
+		if err == io.EOF && int64(used) >= expected {
+			return b[:used], nil
 		}
 		if err != nil {
-			break
-		}
-		var extra [1]byte
-		_, err = io.ReadFull(r, extra[:])
-		if err == io.EOF {
-			return b, nil
-		}
-		if err != nil || expected > 0 {
-			break
-		}
-		larger := min(limit, n*2)
-		if larger <= n || !allocate(larger) {
 			memory.Add(-n)
-			return nil, full
+			return nil, retry.Transport(err, upstream)
 		}
-		next := make([]byte, larger)
-		copy(next, b)
-		memory.Add(-n)
-		b = next
-		n = larger
-		b[used] = extra[0]
-		used++
 	}
-	memory.Add(-n)
-	return nil, upstream
 }
