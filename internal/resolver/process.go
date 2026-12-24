@@ -57,7 +57,11 @@ func (r *Resolver) Browser(ctx context.Context, sel credentials.Selection) (cred
 	name := filepath.Join(dir, "browser.txt")
 	cmd := r.command(ctx, dir, "--no-plugin-dirs", "--proxy", "http://127.0.0.1:0", "--cookies-from-browser", sel.Browser, "--cookies", name)
 	var exit *exec.ExitError
-	if err := cmd.Run(); err != nil && (!errors.As(err, &exit) || exit.ExitCode() != 2) {
+	err = cmd.Run()
+	if ctx.Err() != nil {
+		return credentials.Selection{}, ctx.Err()
+	}
+	if err != nil && (!errors.As(err, &exit) || exit.ExitCode() != 2) {
 		return credentials.Selection{}, required
 	}
 	file, err := os.Open(name)
@@ -68,7 +72,7 @@ func (r *Resolver) Browser(ctx context.Context, sel credentials.Selection) (cred
 	data, err := io.ReadAll(io.LimitReader(file, credentials.MaxSize+1))
 	defer clear(data)
 	if err != nil || ctx.Err() != nil {
-		return credentials.Selection{}, required
+		return credentials.Selection{}, stageError(ctx, required)
 	}
 	sel.Cookies, _, err = credentials.Filter(sel.Service, data)
 	if err != nil {
@@ -101,11 +105,14 @@ func (r *Resolver) extract(ctx context.Context, raw, items string, route *egress
 	if sel.Browser != "" || sel.Profile != "" && len(sel.Cookies) == 0 {
 		return result{}, required
 	}
-	ctx, cancel := context.WithCancel(ctx)
+	if err := ctx.Err(); err != nil {
+		return result{}, err
+	}
+	cmdCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	proxy, closeProxy, err := route.Proxy(ctx)
+	proxy, closeProxy, err := route.Proxy(cmdCtx)
 	if err != nil {
-		return result{}, upstream
+		return result{}, stageError(ctx, upstream)
 	}
 	defer closeProxy()
 	dir, err := os.MkdirTemp(r.temp, "extract-xxxxxxxxxxxx")
@@ -130,16 +137,16 @@ func (r *Resolver) extract(ctx context.Context, raw, items string, route *egress
 		}
 		args = append(args, "--cookies", file)
 	}
-	cmd := r.command(ctx, dir, append(args, "--", raw)...)
+	cmd := r.command(cmdCtx, dir, append(args, "--", raw)...)
 	stdout, stderr := output{limit: 16 << 20, cancel: cancel}, output{limit: 64 << 10}
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err = cmd.Run()
-	if stdout.overflow {
-		return result{}, unsupported
-	}
 	if ctx.Err() != nil {
 		return result{}, ctx.Err()
+	}
+	if stdout.overflow {
+		return result{}, unsupported
 	}
 	if err != nil {
 		msg := strings.ToLower(stderr.buf.String())

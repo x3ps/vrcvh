@@ -87,6 +87,18 @@ func TestResolverHostedTrackProbe(t *testing.T) {
 			w.WriteHeader(206)
 		case "/video":
 			w.Header().Set("Accept-Ranges", "bytes")
+		case "/short":
+			w.Header().Set("Content-Range", "bytes 0-5/42")
+			w.WriteHeader(206)
+			w.(http.Flusher).Flush()
+		case "/large":
+			w.Header().Set("Content-Range", "bytes 0-4096/4097")
+			w.WriteHeader(206)
+			w.(http.Flusher).Flush()
+		case "/encoded":
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("Content-Range", "bytes 0-3/42")
+			w.WriteHeader(206)
 		case "/invalid":
 			w.Header().Set("Content-Range", "bytes 9-12/42")
 			w.WriteHeader(206)
@@ -102,7 +114,11 @@ func TestResolverHostedTrackProbe(t *testing.T) {
 		size   int64
 		tag    string
 		status int
-	}{{"/audio", true, 42, `"audio"`, 0}, {"/video", false, 4, "", 0}, {"/invalid", false, 0, "", 502}, {"/denied", false, 0, "", 403}} {
+	}{
+		{"/audio", true, 42, `"audio"`, 0}, {"/video", false, 4, "", 0},
+		{"/invalid", false, 0, "", 502}, {"/denied", false, 0, "", 403},
+		{"/short", false, 0, "", 502}, {"/large", false, 0, "", 502}, {"/encoded", false, 0, "", 502},
+	} {
 		f := resolver.Format{URL: s.URL + tc.path, Headers: http.Header{"Referer": {"https://example.org/watch"}}}
 		err := resolver.ProbeTrack(t.Context(), s.Client(), &f, true)
 		if tc.status != 0 {

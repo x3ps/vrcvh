@@ -13,11 +13,14 @@ import (
 	"vrcvh/internal/config"
 	"vrcvh/internal/credentials"
 	"vrcvh/internal/egress"
+	"vrcvh/internal/observe"
+	"vrcvh/internal/rules"
 )
 
 type Resolver struct {
-	tools config.Tools
-	temp  string
+	flights extractionPool
+	tools   config.Tools
+	temp    string
 }
 
 func New(tools config.Tools, temp string) *Resolver { return &Resolver{tools: tools, temp: temp} }
@@ -38,6 +41,9 @@ type Format struct {
 	FPS                                                 float64
 	Bitrate, Size                                       int64
 	HDR, Seekable                                       bool
+	Progressive                                         bool
+	ProgressiveHeight                                   int
+	Prefix                                              []byte      `json:"-"` // immutable validated 206 body
 	Headers                                             http.Header `json:"-"`
 	Fragments                                           []Fragment  `json:"-"`
 	Manifest                                            []byte      `json:"-"`
@@ -55,6 +61,15 @@ var (
 	invalidURL  = api.Err(400, "invalid_url", "Expected an HTTP or HTTPS URL")
 )
 
+// A cancelled body read or subprocess can report a transport or exit error
+// instead of the request's cancellation or deadline.
+func stageError(ctx context.Context, err error) error {
+	if cause := ctx.Err(); cause != nil {
+		return cause
+	}
+	return err
+}
+
 func webURL(raw string) *url.URL {
 	u, err := url.Parse(raw)
 	if err != nil || u.Hostname() == "" || u.User != nil || (u.Scheme != "https" && u.Scheme != "http") {
@@ -68,14 +83,26 @@ func (s *Source) expiry() {
 	// omit a timestamp; never retain an extractor result indefinitely.
 	s.ExpiresAt = time.Now().Add(time.Hour)
 	for _, f := range s.Formats {
-		u := webURL(f.URL)
-		if u == nil {
-			continue
+		s.checkExpiry(f.URL)
+		for _, frag := range f.Fragments {
+			s.checkExpiry(frag.URL)
 		}
-		for key, vals := range u.Query() {
-			switch strings.ToLower(key) {
-			case "expire", "expires", "exp":
-				n, err := strconv.ParseInt(vals[0], 10, 64)
+	}
+}
+
+func (s *Source) checkExpiry(raw string) {
+	if !strings.Contains(raw, "?") {
+		return
+	}
+	u := webURL(raw)
+	if u == nil {
+		return
+	}
+	for key, vals := range u.Query() {
+		switch strings.ToLower(key) {
+		case "expire", "expires", "exp":
+			for _, value := range vals {
+				n, err := strconv.ParseInt(value, 10, 64)
 				if t := time.Unix(n, 0); err == nil && n > 0 && t.Before(s.ExpiresAt) {
 					s.ExpiresAt = t
 				}
@@ -85,6 +112,12 @@ func (s *Source) expiry() {
 }
 
 func (r *Resolver) Resolve(ctx context.Context, raw string, client *http.Client, route *egress.Route, sel credentials.Selection) (Source, error) {
+	return r.Discover(ctx, raw, client, client, route, sel, "")
+}
+
+// Discover keeps the initial page check separate from the metered MP4 index
+// request. Only playback supplies an exit key to reuse extractor metadata.
+func (r *Resolver) Discover(ctx context.Context, raw string, client, index *http.Client, route *egress.Route, sel credentials.Selection, exit string) (Source, error) {
 	if webURL(raw) == nil {
 		return Source{}, invalidURL
 	}
@@ -93,21 +126,37 @@ func (r *Resolver) Resolve(ctx context.Context, raw string, client *http.Client,
 	}
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	src, direct, err := probe(ctx, raw, client, len(sel.Cookies) > 0)
+	// Only exact normalised video aliases can bypass file sniffing. The
+	// extractor still uses the selected route's checked proxy for every hop.
+	if kind, id := rules.Known(raw); kind != "youtube" || id == "" || route == nil {
+		end := observe.Start(ctx, "page")
+		src, direct, err := probe(ctx, raw, client, index, len(sel.Cookies) > 0)
+		err = stageError(ctx, err)
+		end(err)
+		if err != nil {
+			return Source{}, err
+		}
+		if direct {
+			src.expiry()
+			return src, nil
+		}
+	}
+	if route == nil {
+		return Source{}, upstream
+	}
+	end := observe.Start(ctx, "extractor")
+	var src Source
+	var err error
+	if exit != "" {
+		src, err = r.shared(ctx, raw, exit, route, sel)
+	} else {
+		src, err = r.extractSource(ctx, raw, route, sel)
+	}
+	err = stageError(ctx, err)
+	end(err)
 	if err != nil {
 		return Source{}, err
 	}
-	if !direct {
-		info, err := r.extract(ctx, raw, "", route, sel)
-		if err != nil {
-			return Source{}, err
-		}
-		src, err = info.source()
-		if err != nil {
-			return Source{}, err
-		}
-	}
-	src.expiry()
 	return src, nil
 }
 
