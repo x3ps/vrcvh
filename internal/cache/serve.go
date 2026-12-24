@@ -8,6 +8,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"vrcvh/internal/demand"
 )
 
 func decimal(s string) (int64, bool) {
@@ -23,8 +25,9 @@ func decimal(s string) (int64, bool) {
 	return int64(n), err == nil
 }
 
-// A server can ignore unknown range units or requests for multiple intervals.
-func selection(value string, size int64) (Range, int) {
+// Selection returns the half-open interval and HTTP status for a Range
+// header. Unknown units and multiple intervals select the whole file.
+func Selection(value string, size int64) (Range, int) {
 	full := Range{0, size}
 	unit, v, ok := strings.Cut(value, "=")
 	if !ok || !strings.EqualFold(unit, "bytes") || strings.Contains(v, ",") {
@@ -75,7 +78,7 @@ func (f *File) Serve(w http.ResponseWriter, r *http.Request, contentType string)
 	h.Set("Referrer-Policy", "no-referrer")
 	selected, status := Range{0, size}, 200
 	if match := r.Header.Get("If-Range"); seekable && (match == "" || match == tag) {
-		selected, status = selection(r.Header.Get("Range"), size)
+		selected, status = Selection(r.Header.Get("Range"), size)
 		if status == 416 {
 			h.Set("Content-Range", fmt.Sprintf("bytes */%d", size))
 			h.Set("Content-Length", "0")
@@ -83,9 +86,11 @@ func (f *File) Serve(w http.ResponseWriter, r *http.Request, contentType string)
 			return nil
 		}
 	}
+	s := subscription{ctx: r.Context()}
 	// Verify the origin honors the requested mode before promising a 206.
 	if r.Method == http.MethodGet {
-		_, _, linear, err := f.available(r.Context(), selected.Start, true, false)
+		defer s.leave(f, false)
+		_, _, linear, err := f.available(&s, selected.Start, true, false)
 		if err != nil {
 			return err
 		}
@@ -115,21 +120,45 @@ func (f *File) Serve(w http.ResponseWriter, r *http.Request, contentType string)
 	if r.Method == http.MethodHead {
 		return nil
 	}
-	return f.stream(w, r, selected)
+	return f.stream(w, &s, selected)
 }
 
-func (f *File) stream(w http.ResponseWriter, r *http.Request, selected Range) error {
-	var chunk *os.File
-	var chunkStart int64
-	defer func() {
-		if chunk != nil {
-			chunk.Close()
+// A cursor keeps at most one non-sparse block open across progressive reads.
+type cursor struct {
+	chunk *os.File
+	start int64
+}
+
+func (c *cursor) close() {
+	if c.chunk != nil {
+		c.chunk.Close()
+		c.chunk = nil
+	}
+}
+
+func (c *cursor) read(f *File, p []byte, pos, start int64, linear bool) (int, error) {
+	if !f.chunks || linear {
+		return f.disk.ReadAt(p, pos)
+	}
+	if c.chunk == nil || c.start != start {
+		c.close()
+		var err error
+		c.chunk, err = os.Open(f.chunk(start))
+		if err != nil {
+			return 0, err
 		}
-	}()
+		c.start = start
+	}
+	return c.chunk.ReadAt(p, pos-start)
+}
+
+func (f *File) stream(w http.ResponseWriter, s *subscription, selected Range) error {
+	var c cursor
+	defer c.close()
 	buf := make([]byte, 64<<10)
 	first := true
 	for pos := selected.Start; selected.End == 0 || pos < selected.End; {
-		start, end, linear, err := f.available(r.Context(), pos, false, false)
+		start, end, linear, err := f.available(s, pos, false, false)
 		if err != nil {
 			return err
 		}
@@ -139,23 +168,12 @@ func (f *File) stream(w http.ResponseWriter, r *http.Request, selected Range) er
 		if selected.End > 0 {
 			end = min(end, selected.End)
 		}
-		disk, offset := f.disk, pos
-		if f.chunks && !linear {
-			if chunk == nil || chunkStart != start {
-				if chunk != nil {
-					chunk.Close()
-				}
-				chunk, err = os.Open(f.chunk(start))
-				if err != nil {
-					return err
-				}
-				chunkStart = start
-			}
-			disk, offset = chunk, pos-start
-		}
-		n, err := disk.ReadAt(buf[:min(int64(len(buf)), end-pos)], offset)
+		n, err := c.read(f, buf[:min(int64(len(buf)), end-pos)], pos, start, linear)
 		if err != nil {
 			return err
+		}
+		if first {
+			demand.Satisfied(s.ctx)
 		}
 		written, err := w.Write(buf[:n])
 		if err != nil {

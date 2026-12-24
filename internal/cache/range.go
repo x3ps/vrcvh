@@ -12,6 +12,7 @@ const blockSize int64 = 4 << 20
 
 type Options struct {
 	Dir, URL, ETag string
+	Prefix         []byte // verified 206 bytes starting at zero; require a strong validator for reuse
 	Size           int64
 	Seekable       bool
 	Client         *http.Client

@@ -2,7 +2,6 @@ package cache
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -52,7 +51,7 @@ func serve(t *testing.T, f *File, method, rng string) *httptest.ResponseRecorder
 
 func TestRangeEarlySharedAndSeek(t *testing.T) {
 	const size = blockSize*2 + 4
-	var first, last, prioritized atomic.Int32
+	var first, last atomic.Int32
 	gate := make(chan struct{})
 	release := sync.OnceFunc(func() { close(gate) })
 	defer release()
@@ -84,12 +83,6 @@ func TestRangeEarlySharedAndSeek(t *testing.T) {
 			w.WriteHeader(500)
 		}
 	}, size)
-	o.Acquire = func(ctx context.Context, seek bool) (func(), error) {
-		if seek {
-			prioritized.Add(1)
-		}
-		return func() {}, nil
-	}
 	f := openFile(t, o)
 	head := serve(t, f, "HEAD", "")
 	if head.Header().Get("Content-Length") != "8388612" || head.Body.Len() != 0 || first.Load() != 0 {
@@ -99,7 +92,12 @@ func TestRangeEarlySharedAndSeek(t *testing.T) {
 	defer player.Close()
 	defer release()
 	player.Client().Timeout = 3 * time.Second
-	a, err := player.Client().Get(player.URL)
+	req, err := http.NewRequest("GET", player.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Range", "bytes=0-4194303")
+	a, err := player.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +110,6 @@ func TestRangeEarlySharedAndSeek(t *testing.T) {
 	if b.Code != 206 || b.Body.String() != "tar" || b.Header().Get("Content-Range") != "bytes 1-3/8388612" {
 		t.Fatal(b)
 	}
-	a.Body.Close()
 	c := serve(t, f, "GET", "bytes=-3")
 	if c.Code != 206 || c.Body.String() != "ail" || c.Header().Get("Content-Length") != "3" {
 		t.Fatal(c)
@@ -123,12 +120,12 @@ func TestRangeEarlySharedAndSeek(t *testing.T) {
 	if d := serve(t, f, "GET", "bytes=8388612-"); d.Code != 416 || d.Header().Get("Content-Range") != "bytes */8388612" {
 		t.Fatal(d)
 	}
-	if first.Load() != 1 || last.Load() != 1 || prioritized.Load() != 2 {
-		t.Fatal("duplicate or unprioritized request")
-	}
 	release()
-	if d := serve(t, f, "GET", "bytes=4194303-4194303"); !bytes.Equal(d.Body.Bytes(), []byte{0}) {
-		t.Fatal("reader cancellation interrupted shared download")
+	if n, err := io.Copy(io.Discard, a.Body); err != nil || n != blockSize-5 {
+		t.Fatal("distant seek interrupted sequential response", n, err)
+	}
+	if first.Load() != 1 || last.Load() != 1 {
+		t.Fatal("duplicate request")
 	}
 }
 
