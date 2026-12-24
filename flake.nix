@@ -53,5 +53,27 @@
         }; });
 
       nixosModules.default = import ./packaging/nixos-module.nix { inherit self; };
+
+      checks = lib.genAttrs systems (system:
+        let
+          inherit (forSystem system) pkgs;
+          package = self.packages.${system}.default;
+        in {
+          package = pkgs.runCommand "vrcvh-package-test" { } ''
+            export HOME="$TMPDIR/home"
+            mkdir -m 700 "$HOME"
+            exe=${lib.getExe package}
+            "$exe" init --config "$HOME/config.toml"
+            test "$("$exe" --version)" = "vrcvh version ${package.version}"
+            env -i HOME="$HOME" PATH=/nonexistent VRCVH_TOKEN="$(printf '%064d' 1)" \
+              "$exe" doctor --config "$HOME/config.toml"
+            touch "$out"
+          '';
+        } // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          nixos = import ./packaging/nixos-test.nix {
+            inherit pkgs;
+            module = self.nixosModules.default;
+          };
+        });
     };
 }
