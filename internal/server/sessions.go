@@ -6,6 +6,8 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"strings"
@@ -15,12 +17,16 @@ import (
 	"vrcvh/internal/api"
 	"vrcvh/internal/bandwidth"
 	"vrcvh/internal/cache"
+	"vrcvh/internal/demand"
 	"vrcvh/internal/jobs"
 	"vrcvh/internal/library"
+	"vrcvh/internal/manifest"
+	"vrcvh/internal/observe"
 	"vrcvh/internal/rules"
 )
 
 type pool struct {
+	sources   sourcePool
 	ctx       context.Context
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
@@ -31,31 +37,42 @@ type pool struct {
 	temporary atomic.Int64
 }
 type transfer struct {
-	processing       *processing
-	ctx              context.Context
-	cancel           context.CancelFunc
-	initialized      chan struct{}
-	err              error
-	v                library.Video
-	up               *upstream
-	dir, name        string
-	file             *cache.File
-	persistent, live bool
-	reserved         atomic.Int64
-	refs             int
-	readers          sync.WaitGroup
-	closeOnce        sync.Once
-	publishMu        sync.RWMutex
-	queued           atomic.Bool
-	published        bool
-	foreground       atomic.Int32
+	retiring           chan struct{} // guarded by pool.mu; same-key admission waits for cleanup
+	processing         *processing
+	ctx                context.Context
+	cancel             context.CancelFunc
+	initialized        chan struct{}
+	err                error
+	v                  library.Video
+	up                 *upstream
+	dir, name, poolKey string
+	file               *cache.File
+	persistent, live   bool
+	progressive        bool
+	discardPartial     bool
+	reserved           atomic.Int64
+	refs               int
+	readers            sync.WaitGroup
+	closeOnce          sync.Once
+	publishMu          sync.RWMutex
+	queued             atomic.Bool
+	published          bool
+	foreground         atomic.Int32
 }
+
+// Selection diagnostics belong to a viewer, not to the shared media.
+type playback struct {
+	input  rules.Input
+	reason string
+}
+
 type session struct {
-	ctx              context.Context
-	cancel           context.CancelFunc
-	id               string
-	task             *transfer
-	input            rules.Input
+	head   playhead
+	ctx    context.Context
+	cancel context.CancelFunc
+	id     string
+	task   *transfer
+	playback
 	expiry, absolute time.Time
 	started          bool
 	readers          int
@@ -96,6 +113,11 @@ func (s *Server) startWorkers() error {
 	if err := s.queue.Start(); err != nil {
 		return err
 	}
+	s.pool.mu.Lock()
+	defer s.pool.mu.Unlock()
+	if err := s.pool.ctx.Err(); err != nil {
+		return err
+	}
 	s.pool.wg.Go(func() {
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
@@ -117,7 +139,9 @@ func (s *Server) startWorkers() error {
 }
 func (s *Server) stopWorkers() error {
 	p := &s.pool
+	p.mu.Lock()
 	p.cancel()
+	p.mu.Unlock()
 	err := s.queue.Close()
 	p.wg.Wait()
 	p.mu.Lock()
@@ -161,7 +185,14 @@ func (s *Server) dispose(t *transfer) {
 			t.up.Route.Close()
 		}
 		if t.persistent {
-			s.library.Release(t.v.ID)
+			if t.up != nil {
+				s.library.Release(t.v.ID)
+				// Neither transient processing inputs nor a randomized key
+				// can be resumed by another transfer.
+				if (t.processing != nil || t.discardPartial) && !t.published {
+					s.library.Remove(t.v.ID, true)
+				}
+			}
 		} else if t.dir != "" {
 			os.RemoveAll(t.dir)
 			s.pool.temporary.Add(-t.reserved.Load())
@@ -172,16 +203,38 @@ func (s *Server) release(t *transfer) {
 	p := &s.pool
 	p.mu.Lock()
 	t.refs--
-	last := t.refs == 0
-	if last && p.tasks[t.v.Key] == t {
-		delete(p.tasks, t.v.Key)
+	if t.refs == 0 && t.retiring == nil {
+		s.retire(t)
+		return
 	}
 	p.mu.Unlock()
-	if last {
-		s.dispose(t)
+}
+
+// Called with pool.mu held; release it while stopping readers and deleting
+// work files. Another resolve must not reopen that directory in the meantime.
+func (s *Server) retire(t *transfer) {
+	p := &s.pool
+	t.retiring = make(chan struct{})
+	p.mu.Unlock()
+	s.dispose(t)
+	p.mu.Lock()
+	if p.tasks[t.poolKey] == t {
+		delete(p.tasks, t.poolKey)
 	}
+	close(t.retiring)
+	p.mu.Unlock()
 }
 func (t *transfer) failed() bool {
+	if t.processing != nil {
+		if lazy := t.processing.lazy; lazy != nil && lazy.Failed() {
+			return true
+		}
+		for _, file := range t.processing.files {
+			if file.Failed() {
+				return true
+			}
+		}
+	}
 	return t.file != nil && t.file.Failed()
 }
 
@@ -190,11 +243,10 @@ func (t *transfer) failed() bool {
 func (s *Server) discardFailed(t *transfer) {
 	p := &s.pool
 	p.mu.Lock()
-	if p.tasks[t.v.Key] != t {
+	if p.tasks[t.poolKey] != t || t.retiring != nil {
 		p.mu.Unlock()
 		return
 	}
-	delete(p.tasks, t.v.Key)
 	t.cancel()
 	for id, ss := range p.sessions {
 		if ss.task == t {
@@ -203,8 +255,7 @@ func (s *Server) discardFailed(t *transfer) {
 			t.foreground.Add(-1)
 		}
 	}
-	p.mu.Unlock()
-	s.dispose(t)
+	s.retire(t)
 }
 
 func (s *Server) expire(now time.Time) {
@@ -229,9 +280,12 @@ func (p *pool) ticket(id string) string {
 	m.Write([]byte(id))
 	return id + "." + base64.RawURLEncoding.EncodeToString(m.Sum(nil))
 }
-func (s *Server) issue(t *transfer, input rules.Input) (api.Resolution, error) {
+func (s *Server) issue(ctx context.Context, t *transfer, selected playback) (api.Resolution, error) {
+	if !s.Credentials.Valid(t.v.Scope) {
+		return api.Resolution{}, missing()
+	}
 	now := time.Now().UTC()
-	ss := &session{id: api.ID(), task: t, input: input, expiry: now.Add(2 * time.Minute), absolute: now.Add(max(6*time.Hour, time.Duration(t.v.Duration*float64(time.Second))+time.Hour))}
+	ss := &session{id: api.ID(), task: t, playback: selected, expiry: now.Add(2 * time.Minute), absolute: now.Add(max(6*time.Hour, time.Duration(t.v.Duration*float64(time.Second))+time.Hour))}
 	p := &s.pool
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -240,6 +294,9 @@ func (s *Server) issue(t *transfer, input rules.Input) (api.Resolution, error) {
 	}
 	if limit := s.C.Settings.Int("bandwidth.max_streams"); limit > 0 && int64(len(p.sessions)) >= limit {
 		return api.Resolution{}, api.Err(429, "stream_limit", "stream limit reached")
+	}
+	if err := ctx.Err(); err != nil {
+		return api.Resolution{}, err
 	}
 	ss.ctx, ss.cancel = context.WithCancel(t.ctx)
 	p.sessions[ss.id] = ss
@@ -267,13 +324,50 @@ func (s *Server) sessions(w http.ResponseWriter, r *http.Request) error {
 	api.JSON(w, 200, api.Page[map[string]any]{Items: s.sessionList()})
 	return nil
 }
+func (t *transfer) representation() (string, int) {
+	p := t.processing
+	switch {
+	case p == nil && (t.up == nil || t.v.State == "ready"):
+		return "cache", t.v.Height
+	case p == nil && t.progressive:
+		return "progressive_mp4", t.v.Height
+	case p == nil:
+		return "direct", t.v.Height
+	case p.lazy != nil:
+		if p.segments != nil {
+			return "lazy_hls", p.lazy.Height()
+		}
+		return "lazy_mp4", p.lazy.Height()
+	case p.movie != nil:
+		return "virtual_mp4", p.movie.Height()
+	case p.segments != nil:
+		if native, ok := p.segments.(*manifest.Stream); ok {
+			if h := native.Height(); h > 0 {
+				return "native_hls", h
+			}
+			return "native_hls", t.v.Height
+		}
+		return "ffmpeg_hls", p.segments.Height()
+	default:
+		return "assembled_mp4", p.options.Height
+	}
+}
+
 func (s *Server) sessionList() []map[string]any {
 	p := &s.pool
 	p.mu.Lock()
 	items := make([]map[string]any, 0, len(p.sessions))
 	for _, ss := range p.sessions {
 		v := ss.task.v
-		items = append(items, map[string]any{"id": ss.id, "video_id": v.ID, "title": v.Title, "readers": ss.readers, "expires_at": ss.expiry, "live": ss.task.live})
+		route, height := ss.task.representation()
+		row := map[string]any{"id": ss.id, "video_id": v.ID, "title": v.Title, "readers": ss.readers, "expires_at": ss.expiry, "live": ss.task.live, "route": route}
+		if height > 0 {
+			row["height"] = height
+		}
+		if ss.reason != "" {
+			row["fallback_reason"] = ss.reason
+		}
+		items = append(items, row)
 	}
 	p.mu.Unlock()
 	return items
@@ -319,10 +413,11 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 		p.mu.Unlock()
 		t.readers.Done()
 		if t.failed() {
+			s.invalidate(t.up)
 			s.discardFailed(t)
 		}
 	}()
-	if !s.Credentials.Valid(t.v.Scope) {
+	if t.failed() || !s.Credentials.Valid(t.v.Scope) {
 		api.Fail(w, missing())
 		return
 	}
@@ -344,42 +439,100 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	stop := context.AfterFunc(ss.ctx, cancel)
 	defer stop()
-	out := &limitedWriter{ResponseWriter: w, ctx: ctx, manager: s.bandwidth, flow: bandwidth.Flow{Upload: true, Stream: ss.id}}
-	err := s.serveTransfer(out, r.WithContext(ctx), t, r.PathValue("name"))
-	if err != nil && !out.sent {
-		api.Fail(w, err)
+	pos := ss.position(r)
+	urgent := pos != nil && pos.urgent
+	if urgent {
+		ctx = demand.With(ctx, true, false)
 	}
-	if err == nil {
+	out := &limitedWriter{ResponseWriter: w, ctx: ctx, manager: s.bandwidth, flow: bandwidth.Flow{Upload: true, Stream: ss.id, Seek: urgent}, position: pos}
+	if s.logger.Enabled(ctx, slog.LevelDebug) {
+		out.start = now
+		ctx = observe.WithStream(ctx)
+	}
+	err := s.serveTransfer(out, r.WithContext(ctx), t, r.PathValue("name"))
+	if ctx.Err() == nil && (err != nil && canFallback(err) || out.incomplete() && r.Method == http.MethodGet) {
+		s.invalidate(t.up)
+	}
+	if err != nil && out.status == 0 && r.Context().Err() == nil {
+		// Serve the error on the client context even if the session expired.
+		out.ctx = r.Context()
+		api.Fail(out, err)
+	}
+	if !out.start.IsZero() {
+		out.logStream(ctx, s.logger, ss, r, err)
+	}
+	// Seeking can cancel a long first GET after minutes of playback.
+	// Its delivered prefix counts as activity, not a completed preview.
+	if out.delivered(r) {
 		p.mu.Lock()
 		ss.started = true
 		p.mu.Unlock()
+	}
+	if pos != nil && pos.segment && out.played(r, err) {
+		if ahead := min(s.C.Settings.Duration("playback.ahead"), 30*time.Second); ahead > 0 {
+			ss.schedule(pos, func(ctx context.Context) {
+				if !s.bandwidth.Paused() && s.Credentials.Valid(t.v.Scope) {
+					ctx, cancel := context.WithTimeout(ctx, ahead)
+					defer cancel()
+					t.processing.lazy.PrepareNext(ctx, int(pos.start), pos.sequential, ahead)
+				}
+			})
+		}
 	}
 }
 
 type limitedWriter struct {
 	http.ResponseWriter
-	ctx     context.Context
-	manager *bandwidth.Manager
-	flow    bandwidth.Flow
-	sent    bool
+	position *position
+	ctx      context.Context
+	manager  *bandwidth.Manager
+	flow     bandwidth.Flow
+	status   int
+	written  int64
+	failed   bool
+	start    time.Time
+	first    time.Duration
 }
 
 func (w *limitedWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
-func (w *limitedWriter) WriteHeader(code int)        { w.sent = true; w.ResponseWriter.WriteHeader(code) }
+func (w *limitedWriter) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+		w.ResponseWriter.WriteHeader(code)
+	}
+}
 func (w *limitedWriter) Write(b []byte) (int, error) {
 	total := 0
 	for len(b) > 0 {
 		n := min(len(b), 32<<10)
 		if err := w.ctx.Err(); err != nil {
+			w.failed = true
 			return total, err
 		}
 		if err := w.manager.Wait(w.ctx, w.flow, n); err != nil {
+			w.failed = true
 			return total, err
 		}
-		w.sent = true
+		if w.status == 0 {
+			w.status = http.StatusOK
+		}
 		sent, err := w.ResponseWriter.Write(b[:n])
+		if w.written == 0 && sent > 0 && !w.start.IsZero() {
+			w.first = time.Since(w.start)
+		}
+		w.written += int64(sent)
+		if sent > 0 {
+			w.flow.Seek = false
+			if pos := w.position; pos != nil && !pos.segment {
+				pos.delivered.Store(w.written)
+			}
+		}
 		total += sent
+		if sent != n && err == nil {
+			err = io.ErrShortWrite
+		}
 		if err != nil {
+			w.failed = true
 			return total, err
 		}
 		b = b[sent:]

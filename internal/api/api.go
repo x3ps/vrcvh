@@ -14,9 +14,10 @@ import (
 )
 
 type ResolveRequest struct {
-	URL     string `json:"url"`
-	Player  string `json:"player"`
-	Quality string `json:"quality"`
+	URL       string `json:"url"`
+	Player    string `json:"player"`
+	Quality   string `json:"quality"`
+	MaxHeight int    `json:"max_height,omitempty"`
 }
 
 type Resolution struct {

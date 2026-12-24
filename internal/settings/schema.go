@@ -62,6 +62,7 @@ var schema = map[string]definition{
 	"transcode.threads":              number("4", 1, 1024),
 	"transcode.concurrent":           number("2", 1, 1024),
 	"transcode.queue_timeout":        field("10s", "duration"),
+	"playback.unity_lazy_mp4":        field("true", "boolean"),
 	"playback.segment_duration":      field("2s", "duration"),
 	"playback.start_buffer":          field("3s", "duration"),
 	"playback.ahead":                 field("20s", "duration"),
@@ -78,7 +79,7 @@ var schema = map[string]definition{
 }
 
 const defaultProfiles = `{
-"default":{"min_height":480,"target_height":1080,"max_height":1440,"max_fps":60,"max_bitrate":"20Mbps","video_codecs":["h264","vp9","av1"],"audio_codecs":["aac","opus","vorbis"],"hdr":false,"cached_higher":"accept","cached_lower":"upgrade","prefer_no_transcode":true},
+"default":{"min_height":360,"target_height":1080,"max_height":1440,"max_fps":60,"max_bitrate":"20Mbps","video_codecs":["h264","vp9","av1"],"audio_codecs":["aac","opus","vorbis"],"hdr":false,"cached_higher":"accept","cached_lower":"upgrade","prefer_no_transcode":true},
 "low":{"min_height":240,"target_height":720,"max_height":720,"max_fps":30,"max_bitrate":"5Mbps","video_codecs":["h264","vp9","av1"],"audio_codecs":["aac","opus","vorbis"],"hdr":false,"cached_higher":"accept","cached_lower":"upgrade","prefer_no_transcode":true},
 "high":{"min_height":480,"target_height":2160,"max_height":2160,"max_fps":60,"max_bitrate":"50Mbps","video_codecs":["h264","vp9","av1"],"audio_codecs":["aac","opus","vorbis"],"hdr":false,"cached_higher":"accept","cached_lower":"upgrade","prefer_no_transcode":true}}`
 

@@ -68,7 +68,7 @@ func TestMediaConvert(t *testing.T) {
 	out := filepath.Join(o.Dir, "result.mp4")
 	var used int64
 	o.Reserve = func(n int64) error { used += n; return nil }
-	if err := e.Convert(ctx, o, out); err != nil {
+	if _, err := e.Convert(ctx, o, out); err != nil {
 		t.Fatal(err)
 	}
 	info, err := e.Probe(ctx, out)
@@ -88,7 +88,7 @@ func TestMediaConvert(t *testing.T) {
 	}
 	o.Duration = 120
 	bad := filepath.Join(o.Dir, "partial.mp4")
-	if err := e.Convert(ctx, o, bad); err == nil {
+	if _, err := e.Convert(ctx, o, bad); err == nil {
 		t.Fatal("truncated video was accepted")
 	}
 	if _, err := os.Stat(bad); !os.IsNotExist(err) {
@@ -160,7 +160,7 @@ func TestMediaRemuxHLS(t *testing.T) {
 	tool(t, "ffmpeg", "-f", "lavfi", "-i", "testsrc2=s=160x128:r=10:d=4", "-f", "lavfi", "-i", "sine=d=4", "-c:v", "libx264", "-threads", "2", "-g", "20", "-c:a", "aac", "-f", "hls", "-hls_time", "2", "-hls_playlist_type", "vod", filepath.Join(dir, "master.m3u8"))
 	in := Input{Handler: http.FileServer(http.Dir(dir)), Name: "master.m3u8"}
 	result := filepath.Join(dir, "output.mp4")
-	if err := e.Convert(t.Context(), Options{Video: in, RequireAudio: true, Duration: 4}, result); err != nil {
+	if _, err := e.Convert(t.Context(), Options{Video: in, RequireAudio: true, Duration: 4}, result); err != nil {
 		t.Fatal(err)
 	}
 	info, err := e.Probe(t.Context(), result)
@@ -263,6 +263,38 @@ func TestMediaSeekAligned(t *testing.T) {
 		}
 	}
 }
+func TestMediaSegmentHeightAndEviction(t *testing.T) {
+	e := engine(t)
+	o := fixture(t)
+	o.MinHeight, o.Height, o.MaxHeight = 500, 720, 720
+	o.Adaptive = true
+	var used atomic.Int64
+	o.Reserve = func(n int64) error { used.Add(n); return nil }
+	o.Release = func(n int64) { used.Add(-n) }
+	s, err := e.Segments(t.Context(), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	w := httptest.NewRecorder()
+	if err := s.Serve(w, httptest.NewRequest("GET", "/", nil), "master.m3u8"); err != nil ||
+		strings.Contains(w.Body.String(), "low.m3u8") || !strings.Contains(w.Body.String(), "target.m3u8") {
+		t.Fatalf("out-of-policy tier: %s (%v)", w.Body, err)
+	}
+	if err := s.Serve(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil), "low-0.ts"); err == nil {
+		t.Fatal("addressable 480p segment below the floor")
+	}
+	if err := s.Prepare(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if s.Height() != 512 || used.Load() <= 0 {
+		t.Fatalf("height %d, reserved %d", s.Height(), used.Load())
+	}
+	if !s.evict(time.Now().Add(time.Second)) || used.Load() != 0 {
+		t.Fatal("eviction retained segment reservation", used.Load())
+	}
+}
+
 func TestMediaQueueAndCancel(t *testing.T) {
 	e := engine(t)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -277,14 +309,14 @@ func TestMediaQueueAndCancel(t *testing.T) {
 		<-r.Context().Done()
 	})}}
 	out := filepath.Join(t.TempDir(), "out.mp4")
-	go func() { done <- e.Convert(ctx, o, out) }()
+	go func() { _, err := e.Convert(ctx, o, out); done <- err }()
 	select {
 	case <-entered:
 	case <-time.After(5 * time.Second):
 		t.Fatal("no input request")
 	}
 	var problem *api.Error
-	if err := e.Convert(t.Context(), o, out); !errors.As(err, &problem) || problem.Status != 503 {
+	if _, err := e.Convert(t.Context(), o, out); !errors.As(err, &problem) || problem.Status != 503 {
 		t.Fatalf("wrong queue result %v", err)
 	}
 	cancel()
@@ -312,7 +344,7 @@ func TestMediaRejectExternalReferences(t *testing.T) {
 	}
 	for _, name := range []string{"master.m3u8", "media.mp4"} {
 		in := Input{Name: name, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, payload) })}
-		if err := e.Convert(t.Context(), Options{Video: in}, file+".out"); err == nil {
+		if _, err := e.Convert(t.Context(), Options{Video: in}, file+".out"); err == nil {
 			t.Fatal("accepted malicious input")
 		}
 	}

@@ -26,7 +26,7 @@ type Options struct {
 	Dir                            string
 	Duration                       float64
 	TranscodeAudio, TranscodeVideo bool
-	Height                         int
+	Height, MinHeight, MaxHeight   int
 	Adaptive, RequireAudio         bool
 	Bitrate                        int64
 	Reserve                        func(int64) error

@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"vrcvh/internal/api"
@@ -29,9 +30,10 @@ type segment struct {
 }
 
 type rendition struct {
-	prefix string
-	height int
-	rate   int64
+	prefix   string
+	height   int
+	rate     int64
+	measured atomic.Int32
 }
 
 type Stream struct {
@@ -42,7 +44,7 @@ type Stream struct {
 	dir          string
 	interval     float64
 	count, ahead int
-	variants     []rendition
+	variants     []*rendition
 	mu           sync.Mutex
 	files        map[string]*segment
 	idle         list.List
@@ -72,13 +74,24 @@ func (e *Engine) Segments(ctx context.Context, o Options) (*Stream, error) {
 	if rate <= 0 {
 		rate = 8000000
 	}
-	if o.Adaptive && o.Height > 480 && rate > 1600000 {
-		s.variants = append(s.variants, rendition{"low", 480, 1600000})
+	if o.Adaptive && o.MinHeight <= 480 && o.Height > 480 && rate > 1600000 {
+		s.variants = append(s.variants, &rendition{prefix: "low", height: 480, rate: 1600000})
 	}
-	s.variants = append(s.variants, rendition{"target", o.Height, rate})
+	s.variants = append(s.variants, &rendition{prefix: "target", height: o.Height, rate: rate})
 	s.wg.Add(1)
 	go s.expire()
 	return s, nil
+}
+
+// Report the best measured rendition. A web player may have requested
+// only the low tier; a playlist alone proves nothing about dimensions.
+func (s *Stream) Height() int {
+	for i := len(s.variants) - 1; i >= 0; i-- {
+		if h := s.variants[i].measured.Load(); h > 0 {
+			return int(h)
+		}
+	}
+	return 0
 }
 
 func (s *Stream) Close() error {
@@ -122,7 +135,7 @@ func (s *Stream) Serve(w http.ResponseWriter, r *http.Request, name string) erro
 	}
 	for _, v := range s.variants {
 		if name == v.prefix+".m3u8" {
-			return s.playlist(w, r, &v)
+			return s.playlist(w, r, v)
 		}
 		tail, ok := strings.CutPrefix(name, v.prefix+"-")
 		if !ok {
@@ -141,7 +154,46 @@ func (s *Stream) Serve(w http.ResponseWriter, r *http.Request, name string) erro
 	return api.Err(404, "not_found", "Unknown media resource")
 }
 
-func (s *Stream) serveSegment(w http.ResponseWriter, r *http.Request, name string, v rendition, n int) error {
+// Prepare verifies one target segment while a fallback is still possible.
+// Leave normal read-ahead to the player, and reuse the completed segment.
+func (s *Stream) Prepare(ctx context.Context) error {
+	v := s.variants[len(s.variants)-1]
+	s.mu.Lock()
+	if err := s.ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	item := s.claim(v.prefix+"-0.ts", v, 0, 1)
+	s.mu.Unlock()
+	select {
+	case <-item.done:
+		return item.err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	}
+}
+
+// Caller holds mu.
+func (s *Stream) claim(name string, v *rendition, n, ahead int) *segment {
+	if item := s.files[name]; item != nil {
+		return item
+	}
+	end := n
+	for ; end < min(s.count, n+ahead); end++ {
+		key := v.prefix + "-" + strconv.Itoa(end) + ".ts"
+		if s.files[key] != nil {
+			break
+		}
+		s.files[key] = &segment{done: make(chan struct{})}
+	}
+	s.wg.Add(1)
+	go s.generate(v, n, end)
+	return s.files[name]
+}
+
+func (s *Stream) serveSegment(w http.ResponseWriter, r *http.Request, name string, v *rendition, n int) error {
 	s.mu.Lock()
 	if err := s.ctx.Err(); err != nil {
 		s.mu.Unlock()
@@ -149,20 +201,7 @@ func (s *Stream) serveSegment(w http.ResponseWriter, r *http.Request, name strin
 	}
 	s.wg.Add(1)
 	defer s.wg.Done()
-	item := s.files[name]
-	if item == nil {
-		end := n
-		for ; end < min(s.count, n+s.ahead); end++ {
-			key := v.prefix + "-" + strconv.Itoa(end) + ".ts"
-			if s.files[key] != nil {
-				break
-			}
-			s.files[key] = &segment{done: make(chan struct{})}
-		}
-		item = s.files[name]
-		s.wg.Add(1)
-		go s.generate(v, n, end)
-	}
+	item := s.claim(name, v, n, s.ahead)
 	if item.idle != nil {
 		s.idle.Remove(item.idle)
 		item.idle = nil
@@ -252,16 +291,29 @@ func (s *Stream) reserve(size int64) error {
 	}
 }
 
-func (s *Stream) generate(v rendition, start, end int) {
+func (s *Stream) generate(v *rendition, start, end int) {
 	defer s.wg.Done()
 	next := start
 	err := s.encode(v, start, end, func(name string) error {
 		if next >= end || name != v.prefix+"-"+strconv.Itoa(next)+".ts" {
 			return unsupported()
 		}
-		info, err := os.Stat(filepath.Join(s.dir, name))
+		path := filepath.Join(s.dir, name)
+		info, err := os.Stat(path)
 		if err != nil || info.Size() == 0 || info.Size()%188 != 0 {
 			return unsupported()
+		}
+		// The scale filter never upscales. Measure the first completed
+		// segment, not the requested ceiling or the extractor's guess.
+		if v.measured.Load() == 0 {
+			video, err := s.e.Probe(s.ctx, path)
+			if err != nil {
+				return err
+			}
+			if err := s.o.checkHeight(video.Height); err != nil {
+				return err
+			}
+			v.measured.Store(int32(video.Height))
 		}
 		if err = s.reserve(info.Size()); err != nil {
 			return err
@@ -290,7 +342,7 @@ func (s *Stream) generate(v rendition, start, end int) {
 	}
 }
 
-func (s *Stream) encode(v rendition, start, end int, line func(string) error) error {
+func (s *Stream) encode(v *rendition, start, end int, line func(string) error) error {
 	e := s.e
 	if err := e.acquire(s.ctx); err != nil {
 		return err

@@ -14,6 +14,13 @@ import (
 
 func decimal(f float64) string { return strconv.FormatFloat(f, 'f', 6, 64) }
 
+func (o Options) checkHeight(height int) error {
+	if height < o.MinHeight || o.MaxHeight > 0 && height > o.MaxHeight {
+		return api.Err(422, "no_compatible_format", "Video dimensions outside playback limits")
+	}
+	return nil
+}
+
 func (e *Engine) allowed(o Options) error {
 	if (o.TranscodeVideo || o.TranscodeAudio) && e.reg.Get("transcode.mode") == "never" {
 		return api.Err(422, "no_compatible_format", "Transcoding is disabled")
@@ -90,24 +97,24 @@ func (e *Engine) run(ctx context.Context, a *adapter, dir string, args []string,
 	return nil
 }
 
-func (e *Engine) Convert(ctx context.Context, o Options, out string) error {
+func (e *Engine) Convert(ctx context.Context, o Options, out string) (Info, error) {
 	if err := e.allowed(o); err != nil {
-		return err
+		return Info{}, err
 	}
 	if err := e.acquire(ctx); err != nil {
-		return err
+		return Info{}, err
 	}
 	defer e.release()
 	ctx, cancel := context.WithTimeout(ctx, 6*time.Hour)
 	defer cancel()
 	a, err := connect(ctx, o)
 	if err != nil {
-		return err
+		return Info{}, err
 	}
 	defer a.close()
 	tmp, err := tempOutput(out)
 	if err != nil {
-		return err
+		return Info{}, err
 	}
 	defer os.Remove(tmp)
 	args := a.appendInputs(e.args(), 0, e.reg.Get("transcode.threads"))
@@ -136,28 +143,31 @@ func (e *Engine) Convert(ctx context.Context, o Options, out string) error {
 		return nil
 	})
 	if err != nil {
-		return err
+		return Info{}, err
 	}
 	stat, err := os.Stat(tmp)
 	if err != nil {
-		return err
+		return Info{}, err
 	}
 	if err = reserve(stat.Size()); err != nil {
-		return err
+		return Info{}, err
 	}
 	info, err := e.probe(ctx, tmp, true)
 	if err != nil {
-		return err
+		return Info{}, err
 	}
 	if (o.TranscodeVideo && info.VideoCodec != "h264") || ((o.Audio != nil || o.RequireAudio) && info.AudioCodec == "") || (o.TranscodeAudio && info.AudioCodec != "" && info.AudioCodec != "aac") || (o.Duration > 0 && math.Abs(info.Duration-o.Duration) > math.Max(1, o.Duration*0.01)) {
-		return unsupported()
+		return Info{}, unsupported()
 	}
 	if err = ctx.Err(); err != nil {
-		return err
+		return Info{}, err
+	}
+	if err = o.checkHeight(info.Height); err != nil {
+		return Info{}, err
 	}
 	if err = os.Rename(tmp, out); err != nil {
-		return err
+		return Info{}, err
 	}
 	charged = 0
-	return nil
+	return info, nil
 }

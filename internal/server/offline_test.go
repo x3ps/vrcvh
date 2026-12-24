@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/http"
 	"os"
 	"os/exec"
@@ -21,6 +22,54 @@ func sampleMovie(t *testing.T) []byte {
 	}
 	return data
 }
+func TestCacheDirectMasterIncompatibleCopy(t *testing.T) {
+	segment := func(size string) []byte {
+		data, err := exec.CommandContext(t.Context(), "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=size="+size+":rate=5", "-f", "lavfi", "-i", "sine", "-t", "1", "-c:v", "libx264", "-threads", "1", "-c:a", "aac", "-f", "mpegts", "pipe:1").Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	highTS, lowTS := segment("1920x1080"), segment("1280x720")
+	var low atomic.Int32
+	s, token := fixtureServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		switch r.URL.Path {
+		case "/master.m3u8":
+			w.Write([]byte("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1920x1080\nhigh.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=1280x720\nlow.m3u8\n"))
+		case "/low.m3u8", "/high.m3u8":
+			name := "high.ts"
+			if r.URL.Path == "/low.m3u8" {
+				low.Add(1)
+				name = "low.ts"
+			}
+			w.Write([]byte("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n" + name + "\n#EXT-X-ENDLIST\n"))
+		case "/low.ts":
+			w.Write(lowTS)
+		case "/high.ts":
+			w.Write(highTS)
+		default:
+			http.NotFound(w, r)
+		}
+	}), "[cache]\npolicy='manual'")
+	const raw = "http://media.example.org/master.m3u8"
+	id, err := s.runJob(t.Context(), jobs.Job{Scope: "public"}, raw, func(int64, int64) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, err := s.library.Get(id); err != nil || v.Height != 1080 || low.Load() != 0 {
+		t.Fatal("expected only the high rendition cached", v.Height, err)
+	}
+	body := privateRequest(t, s, token, "POST", "/resolve", api.ResolveRequest{URL: raw, Player: "avpro", MaxHeight: 720}, 200)
+	var res api.Resolution
+	if err := json.Unmarshal(body, &res); err != nil || !bytes.Equal(firstHLSResource(t, s, res.PlaybackURL, token), lowTS) {
+		t.Fatal("did not play the 720p source", err)
+	}
+	if rows := s.sessionList(); len(rows) != 1 || rows[0]["height"] != 720 || rows[0]["route"] != "native_hls" || low.Load() != 1 {
+		t.Fatalf("compatible online rendition not selected: %+v", rows)
+	}
+}
+
 func TestCacheOfflinePolicy(t *testing.T) {
 	data := sampleMovie(t)
 	var requests atomic.Int32

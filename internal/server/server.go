@@ -31,6 +31,7 @@ import (
 )
 
 type Server struct {
+	budget      struct{ total, reserve, index time.Duration }
 	logger      *slog.Logger
 	media       *media.Engine
 	pool        pool
@@ -80,6 +81,7 @@ func New(c config.Config, token string) (*Server, error) {
 		C: c, DB: db, Credentials: creds, Mux: http.NewServeMux(),
 		tokenHash: sha256.Sum256([]byte(token)), policy: p, newRoute: egress.New,
 	}
+	s.budget.total, s.budget.reserve, s.budget.index = resolveTimeout, fallbackReserve, indexTimeout
 	s.Mux.HandleFunc("GET /healthz", s.health)
 	s.resolver = resolver.New(c.Tools, s.workDir())
 	s.media = media.New(c.Tools, c.Settings)
@@ -92,7 +94,11 @@ func New(c config.Config, token string) (*Server, error) {
 	}
 	return s, nil
 }
-func (s *Server) Close() error { return errors.Join(s.stopWorkers(), s.DB.Close()) }
+func (s *Server) Close() error {
+	err := s.stopWorkers()
+	s.resolver.Close()
+	return errors.Join(err, s.DB.Close())
+}
 
 type handler func(http.ResponseWriter, *http.Request) error
 
@@ -118,6 +124,10 @@ func (s *Server) handle(pattern string, h handler) {
 			err = api.Err(401, "unauthorized", "authentication required")
 		} else {
 			err = h(w, r)
+		}
+		if err != nil && r.Context().Err() == context.Canceled {
+			s.logger.Warn("client disconnected", "operation", pattern)
+			return
 		}
 		if err != nil || r.Method != "GET" && r.Method != "HEAD" {
 			s.logAction(pattern, err)

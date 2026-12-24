@@ -90,7 +90,7 @@ func (s *Server) play(w http.ResponseWriter, r *http.Request) error {
 				}
 			}
 		}
-		t, input, err = s.selectCached(r.Context(), sourcePlan{Input: input, Decision: d}, api.ResolveRequest{Player: "web", Quality: in.Quality}, candidates, false)
+		t, input, err = s.selectCached(r.Context(), sourcePlan{Input: input, Decision: d}, api.ResolveRequest{Player: "web", Quality: in.Quality}, candidates, false, false)
 	}
 	if err != nil {
 		return err
@@ -98,7 +98,7 @@ func (s *Server) play(w http.ResponseWriter, r *http.Request) error {
 	if t == nil {
 		return api.Err(422, "no_compatible_format", "no compatible cached variant")
 	}
-	res, err := s.issue(t, input)
+	res, err := s.issue(r.Context(), t, playback{input: input})
 	if err != nil {
 		s.release(t)
 		return err

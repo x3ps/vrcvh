@@ -9,11 +9,13 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 
 	"vrcvh/internal/api"
 	"vrcvh/internal/config"
 	"vrcvh/internal/credentials"
 	"vrcvh/internal/egress"
+	"vrcvh/internal/observe"
 	"vrcvh/internal/quality"
 	"vrcvh/internal/resolver"
 	"vrcvh/internal/rules"
@@ -27,10 +29,47 @@ type sourcePlan struct {
 }
 type upstream struct {
 	sourcePlan
-	Source resolver.Source
-	Client *http.Client
-	Route  *egress.Route
-	Exit   string
+	Source        resolver.Source
+	Client        *http.Client
+	Route         *egress.Route
+	Exit          string
+	verifyStart   bool
+	indexDeadline time.Time
+}
+
+// Each transfer consumes its route, even on failure. A backup may reuse the
+// extraction and filtered jar, but gets a fresh client on the same exit.
+func (s *Server) nextAttempt(up *upstream) (*upstream, error) {
+	p, err := s.plan(up.Input)
+	if err != nil {
+		return nil, err
+	}
+	if p.Decision.Action != "allow" || p.Decision.URL != up.Decision.URL || p.Decision.Proxy != up.Decision.Proxy ||
+		p.Selection.Scope != up.Selection.Scope || p.Selection.Generation != up.Selection.Generation || !s.Credentials.Valid(up.Selection.Scope) {
+		return nil, missing()
+	}
+	for _, profile := range s.policy.routes[p.Decision.Proxy] {
+		if profile.Name != up.Exit {
+			continue
+		}
+		route, err := s.newRoute(profile, s.policy.secrets[profile.Name])
+		if err != nil {
+			return nil, err
+		}
+		backup := *up
+		backup.Route = route
+		backup.Client = route.Client(up.Client.Jar)
+		return &backup, nil
+	}
+	return nil, missing()
+}
+
+func (up *upstream) exitKey() string { return up.Decision.Proxy + "\x00" + up.Exit }
+
+func (s *Server) invalidate(up *upstream) {
+	if up != nil && up.Source.Extractor != "direct" {
+		s.resolver.Invalidate(up.Decision.URL, up.exitKey(), up.Selection)
+	}
 }
 
 type policy struct {
@@ -146,6 +185,27 @@ func (s *Server) plan(input rules.Input) (sourcePlan, error) {
 	p.Selection = sel
 	return p, nil
 }
+
+// Use a probed copy for the selected format. Extractor results may be shared
+// by other viewers, whose choices and limits are independent.
+func sourceMetadata(src resolver.Source, raw string, probed *resolver.Format) *rules.Metadata {
+	m := &rules.Metadata{Extractor: src.Extractor, VideoID: src.VideoID, ChannelID: src.ChannelID, Uploader: src.Uploader, Duration: src.Duration, Live: src.Live, Short: strings.Contains(raw, "/shorts/")}
+	for i := range src.Formats {
+		f := &src.Formats[i]
+		if probed != nil && f.ID == probed.ID && f.URL == probed.URL {
+			f = probed
+		}
+		h := f.Height
+		if f.Progressive && f.ProgressiveHeight > 0 {
+			h = f.ProgressiveHeight
+		}
+		if h >= m.Height {
+			m.Height, m.Size, m.Protocol = h, f.Size, f.Protocol
+		}
+	}
+	return m
+}
+
 func (s *Server) extract(ctx context.Context, p sourcePlan, playlist string) (*upstream, []string, error) {
 	if p.Decision.Action == "serve_local" || p.Decision.Action == "cache_only" {
 		return nil, nil, api.Err(404, "cache_miss", "no matching cached variant")
@@ -183,22 +243,26 @@ func (s *Server) extract(ctx context.Context, p sourcePlan, playlist string) (*u
 				return nil, items, nil
 			}
 		} else {
-			remote.Source, err = s.resolver.Resolve(ctx, p.Decision.URL, remote.Client, route, sel)
+			end := observe.Start(ctx, "source")
+			var exit string
+			if p.Input.Client == "wrapper" {
+				exit = remote.exitKey()
+			}
+			index := *remote.Client
+			index.Transport = segmentTransport{s: s, base: index.Transport, flow: remote.flow(), scope: sel.Scope}
+			remote.Source, err = s.resolver.Discover(ctx, p.Decision.URL, remote.Client, &index, route, sel, exit)
+			end(err)
+			if ctx.Err() != nil {
+				route.Close()
+				return nil, nil, ctx.Err()
+			}
 			if err == nil {
-				src := remote.Source
 				input := p.Input
-				m := rules.Metadata{Extractor: src.Extractor, VideoID: src.VideoID, ChannelID: src.ChannelID, Uploader: src.Uploader, Duration: src.Duration, Live: src.Live, Short: strings.Contains(p.Decision.URL, "/shorts/")}
-				for _, f := range src.Formats {
-					if f.Height >= m.Height {
-						m.Height = f.Height
-						m.Size = f.Size
-						m.Protocol = f.Protocol
-					}
-				}
-				input.Meta = &m
+				input.Meta = sourceMetadata(remote.Source, p.Decision.URL, nil)
 				remote.Input = input
 				remote.Decision, err = s.decide(input)
-				if err == nil && remote.Decision.URL == p.Decision.URL && remote.Decision.Action != "cache_only" && remote.Decision.Action != "serve_local" {
+				if err == nil && remote.Decision.URL == p.Decision.URL && remote.Decision.Action == "allow" &&
+					remote.Decision.Proxy == p.Decision.Proxy && remote.Decision.Cookies == p.Decision.Cookies && s.Credentials.Valid(sel.Scope) {
 					return remote, nil, nil
 				}
 				route.Close()
@@ -260,13 +324,36 @@ func (s *Server) inspect(w http.ResponseWriter, r *http.Request) error {
 		result["policy"] = up.Decision.Policy
 		result["formats"] = len(up.Source.Formats)
 		result["live"] = up.Source.Live
-		choice, err := s.selectChoice(up.Source.Formats, in.Player, "", up.Decision, false)
+		choice, _, err := s.choices(up.Source.Formats, api.ResolveRequest{Player: in.Player}, up.Decision, quality.Playback, false, up.Source.Live)
 		if err != nil {
+			return err
+		}
+		if err := verifiedHeight(&choice); err != nil {
 			return err
 		}
 		result["quality"] = choice.Name
 		result["reason"] = quality.Describe(choice)
+		result["stage"] = "preliminary"
+		if choice.Video.Height > 0 {
+			result["height"] = choice.Video.Height
+		}
+		result["route"] = s.candidateRoute(up, choice)
 	}
 	api.JSON(w, 200, result)
 	return nil
+}
+
+func (s *Server) candidateRoute(up *upstream, choice quality.Choice) string {
+	switch {
+	case choice.Virtual:
+		return "virtual_mp4"
+	case !processed(choice):
+		return "direct"
+	case segmented(choice.Video) && choice.Audio == nil && !choice.TranscodeVideo && !choice.TranscodeAudio && up.Input.Player != "unity":
+		return "native_hls"
+	case up.Input.Player != "unity" && up.Source.Duration > 0 && s.C.Settings.Get("transcode.mode") != "never":
+		return "ffmpeg_hls"
+	default:
+		return "assembled_mp4"
+	}
 }

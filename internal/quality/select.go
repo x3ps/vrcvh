@@ -52,13 +52,13 @@ func validCodecs(list []string, allowed ...string) bool {
 
 type profiles struct {
 	raw    string
-	byName map[string]profile
+	byName map[string]*profile
 }
 
 // Reuse the validated profiles for successive selections with the same configuration.
 var last atomic.Pointer[profiles]
 
-func parse(raw string) (map[string]profile, error) {
+func parse(raw string) (map[string]*profile, error) {
 	if p := last.Load(); p != nil && p.raw == raw {
 		return p.byName, nil
 	}
@@ -68,7 +68,7 @@ func parse(raw string) (map[string]profile, error) {
 	if err != nil || start != json.Delim('{') {
 		return nil, invalid
 	}
-	all := make(map[string]profile)
+	all := make(map[string]*profile)
 	for dec.More() {
 		key, err := dec.Token()
 		name, ok := key.(string)
@@ -92,7 +92,7 @@ func parse(raw string) (map[string]profile, error) {
 		if rate == 0 {
 			p.bits = math.MaxInt64
 		}
-		all[name] = p
+		all[name] = &p
 	}
 	if end, err := dec.Token(); err != nil || end != json.Delim('}') || len(all) == 0 || dec.Decode(new(any)) != io.EOF {
 		return nil, invalid
@@ -111,10 +111,38 @@ type Choice struct {
 	Video                                          resolver.Format  `json:"-"`
 	Audio                                          *resolver.Format `json:"-"`
 	TranscodeVideo, TranscodeAudio, Remux, Upgrade bool
+	Virtual                                        bool // candidate; both files still require range and index checks
 	Name                                           string
-	TargetHeight, MaxHeight                        int
+	MinHeight, TargetHeight, MaxHeight             int
+	MaxFPS                                         float64
+	HDR                                            bool
 	MaxBitrate                                     int64 // bits/s, zero for unlimited
 	cached                                         bool
+	profile                                        *profile
+}
+
+// AllowsCodec checks a manifest codec or comma-separated CODECS attribute.
+// Unspecified codecs are left to probing; unknown declared ones are not.
+func (c *Choice) AllowsCodec(raw string) bool {
+	if raw == "" {
+		return true
+	}
+	for item := range strings.SplitSeq(raw, ",") {
+		v := codec(strings.TrimSpace(item))
+		switch v {
+		case "h264", "hevc", "vp8", "vp9", "av1":
+			if !c.TranscodeVideo && (v != "h264" || !slices.Contains(c.profile.VideoCodecs, v)) {
+				return false
+			}
+		case "aac", "opus", "vorbis", "mp3", "ac3", "eac3":
+			if !c.TranscodeAudio && (v != "aac" || !slices.Contains(c.profile.AudioCodecs, v)) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // Describe never interpolates extractor-controlled strings (including track IDs).
@@ -127,6 +155,8 @@ func Describe(c Choice) string {
 		action = "encode video only"
 	case c.TranscodeAudio:
 		action = "encode audio only"
+	case c.Virtual:
+		action = "virtual MP4 candidate"
 	case c.Remux:
 		action = "remux"
 	}
@@ -146,32 +176,65 @@ func Describe(c Choice) string {
 	return fmt.Sprintf("%s: %s for %dp target, %dp ceiling; %s", c.Name, source, c.TargetHeight, c.MaxHeight, action)
 }
 
-func Select(reg *settings.Values, formats []resolver.Format, player, requested, forced string, cached bool) (Choice, error) {
-	return choose(reg, formats, player, requested, forced, cached, false, false)
+// Use distinguishes interactive startup from a job that can wait for assembly.
+type Use uint8
+
+const (
+	Playback Use = iota
+	Download
+	Cached
+)
+
+// Limits narrows a profile for one request. Zero ceilings add no restriction.
+type Limits struct {
+	MaxHeight           int
+	MaxBitrate          int64 // bits/s, including audio
+	Busy, Offline, Live bool
+}
+
+func Select(reg *settings.Values, formats []resolver.Format, player, requested, forced string, use Use) (Choice, error) {
+	c, _, err := Choose(reg, formats, player, requested, forced, use, Limits{})
+	return c, err
 }
 
 // Offline relaxes only download preferences, never playback or access limits.
 func Offline(reg *settings.Values, formats []resolver.Format, player, requested, forced string) (Choice, error) {
-	return choose(reg, formats, player, requested, forced, true, true, false)
+	c, _, err := Choose(reg, formats, player, requested, forced, Cached, Limits{Offline: true})
+	return c, err
 }
 
 // WithoutEncoder selects a compatible fallback before waiting for a worker.
-func WithoutEncoder(reg *settings.Values, formats []resolver.Format, player, requested, forced string, cached bool) (Choice, error) {
-	return choose(reg, formats, player, requested, forced, cached, false, true)
+func WithoutEncoder(reg *settings.Values, formats []resolver.Format, player, requested, forced string, use Use) (Choice, error) {
+	c, _, err := Choose(reg, formats, player, requested, forced, use, Limits{Busy: true})
+	return c, err
 }
 
-func choose(reg *settings.Values, formats []resolver.Format, player, requested, forced string, cached, offline, busy bool) (Choice, error) {
+// Choose also returns the best distinct route requiring neither assembly,
+// indexing nor encoding. An empty fallback.Name means there is no such route.
+func Choose(reg *settings.Values, formats []resolver.Format, player, requested, forced string, use Use, limits Limits) (primary, fallback Choice, err error) {
+	cached := use == Cached
 	all, err := parse(reg.Get("quality.profiles"))
 	if err != nil {
-		return Choice{}, err
+		return Choice{}, Choice{}, err
 	}
 	name := cmp.Or(forced, requested, reg.Get("quality.default"))
-	p, ok := all[name]
-	if !ok || requested != "" && all[requested].TargetHeight == 0 {
-		return Choice{}, api.Err(400, "invalid_quality", "Unknown quality profile")
+	selected := all[name]
+	if selected == nil || requested != "" && all[requested] == nil {
+		return Choice{}, Choice{}, api.Err(400, "invalid_quality", "Unknown quality profile")
 	}
 	if player != "avpro" && player != "unity" && player != "web" {
-		return Choice{}, api.Err(400, "invalid_player", "Unknown player")
+		return Choice{}, Choice{}, api.Err(400, "invalid_player", "Unknown player")
+	}
+	p := *selected
+	if limits.MaxHeight > 0 {
+		p.MaxHeight = min(p.MaxHeight, limits.MaxHeight)
+		p.TargetHeight = min(p.TargetHeight, p.MaxHeight)
+		if p.MaxHeight < p.MinHeight {
+			return Choice{}, Choice{}, incompatible
+		}
+	}
+	if limits.MaxBitrate > 0 {
+		p.bits = min(p.bits, limits.MaxBitrate)
 	}
 	// Outgoing rates are stored in bytes/s. Leave one fifth free for peaks,
 	// buffering and protocol overhead. Do not apply download limits to hits.
@@ -181,38 +244,46 @@ func choose(reg *settings.Values, formats []resolver.Format, player, requested, 
 		}
 	}
 	mode := reg.Get("transcode.mode")
-	if busy {
+	if limits.Busy {
 		if mode == "always" {
-			return Choice{}, incompatible
+			return Choice{}, Choice{}, incompatible
 		}
 		mode = "never"
 	}
-	if offline {
+	if limits.Offline {
 		p.CachedHigher, p.CachedLower = "accept", "accept"
 	}
-	var aac, other audioTracks
-	var hasAudio bool
+	game := use == Playback && player != "web"
+	virtual := game && !limits.Live && mode != "always"
+	var files, aac, other audioTracks
+	// Non-game consumers can still use an intentionally silent source,
+	// but must not silently drop an available soundtrack that exceeds limits.
+	requireAudio := game
 	for i := range formats {
 		f := &formats[i]
 		if f.AudioCodec == "none" {
 			continue
 		}
-		if f.VideoCodec == "none" && f.Bitrate >= 0 {
-			if codec(f.AudioCodec) == "aac" {
-				aac = append(aac, f)
-			} else {
-				other = append(other, f)
-			}
+		requireAudio = true
+		if f.VideoCodec != "none" || f.Bitrate < 0 || f.Bitrate > p.bits {
+			continue
 		}
-		hasAudio = true
+		switch {
+		case codec(f.AudioCodec) != "aac":
+			other = append(other, f)
+		case virtual && mp4File(f, true):
+			files = append(files, f)
+		default:
+			aac = append(aac, f)
+		}
 	}
+	files.sort()
 	aac.sort()
 	other.sort()
-	var best Choice
-	var bestRank rank
+	var primaryRank, fallbackRank rank
 	for i := range formats {
 		f := &formats[i]
-		if f.VideoCodec == "none" || f.Height != 0 && (f.Height < p.MinHeight || f.Height > p.MaxHeight) || f.FPS > p.MaxFPS || f.FPS < 0 || f.HDR && !p.HDR || f.Bitrate < 0 || f.Bitrate > p.bits {
+		if !p.allowsVideo(f) {
 			continue
 		}
 		higher := cached && f.Height > p.TargetHeight
@@ -220,40 +291,135 @@ func choose(reg *settings.Values, formats []resolver.Format, player, requested, 
 		if higher && p.CachedHigher == "download" || lower && p.CachedLower == "download" {
 			continue
 		}
-		var a *resolver.Format
-		if f.AudioCodec == "none" && hasAudio {
+		c := Choice{
+			Video: *f, Name: name, profile: selected, MinHeight: p.MinHeight, TargetHeight: p.TargetHeight, MaxHeight: p.MaxHeight,
+			MaxFPS: p.MaxFPS, HDR: p.HDR, MaxBitrate: p.bits, Upgrade: lower && p.CachedLower == "upgrade", cached: cached,
+		}
+		if f.AudioCodec == "none" && requireAudio {
 			remaining := p.bits - f.Bitrate
 			if mode == "always" && remaining < 192000 {
 				continue
 			}
-			a = aac.best(remaining)
-			if a == nil && remaining >= 192000 {
-				a = other.best(remaining)
+			c.Audio = files.best(remaining)
+			c.Virtual = c.Audio != nil && codec(f.VideoCodec) == "h264" && mp4File(f, false)
+			if !c.Virtual {
+				if a := aac.best(remaining); a != nil && (c.Audio == nil || a.Bitrate > c.Audio.Bitrate) {
+					c.Audio = a
+				}
 			}
-			if a == nil {
+			if c.Audio == nil && remaining >= 192000 {
+				c.Audio = other.best(remaining)
+			}
+			if c.Audio == nil {
 				continue
 			}
 		}
-		c := Choice{Video: *f, Audio: a, Name: name, TargetHeight: p.TargetHeight, MaxHeight: p.MaxHeight, MaxBitrate: p.bits, Upgrade: lower && p.CachedLower == "upgrade", cached: cached}
 		if c.MaxBitrate == math.MaxInt64 {
 			c.MaxBitrate = 0
 		}
 		if !p.prepare(&c, player, mode, higher && p.CachedHigher == "transcode") {
 			continue
 		}
-		r := p.rank(c)
-		if best.Name == "" || slices.Compare(r[:], bestRank[:]) < 0 {
-			best, bestRank = c, r
+		if game && !c.Virtual && !c.ready() && (limits.Busy || limits.Live) {
+			continue
+		}
+		r := p.rank(&c, game, player == "unity" || mode == "never")
+		if game && player == "unity" && !limits.Live {
+			// Prefer a higher frame rate only within an otherwise equal route.
+			r[6], r[5] = r[5], -int64(f.FPS*1000)
+		}
+		if cached && player != "web" && lower && p.CachedHigher == "accept" {
+			// Don't start an upgrade when a compatible target-or-better
+			// file is already resident, even if the lower one is closer.
+			r[0] = 1
+		}
+		if primary.Name == "" || slices.Compare(r[:], primaryRank[:]) < 0 {
+			// A displaced direct route outranks every previous fallback.
+			if primary.Name != "" && primary.ready() {
+				fallback, fallbackRank = primary, primaryRank
+			}
+			primary, primaryRank = c, r
+		} else if c.ready() && (fallback.Name == "" || slices.Compare(r[:], fallbackRank[:]) < 0) {
+			fallback, fallbackRank = c, r
 		}
 	}
-	if best.Name == "" {
-		return Choice{}, incompatible
+	if primary.Name == "" {
+		return Choice{}, Choice{}, incompatible
 	}
-	return best, nil
+	return primary, fallback, nil
+}
+
+func (p *profile) allowsVideo(f *resolver.Format) bool {
+	return f.VideoCodec != "none" && (f.Height == 0 || f.Height >= p.MinHeight && f.Height <= p.MaxHeight) &&
+		f.FPS >= 0 && f.FPS <= p.MaxFPS && (!f.HDR || p.HDR) && f.Bitrate >= 0 && f.Bitrate <= p.bits
+}
+
+func sameTrack(a, b *resolver.Format) bool {
+	return a == b || a.URL != "" && a.URL == b.URL || a.ID != "" && a.ID == b.ID
+}
+
+// LowerVirtual ranks only distinct, lower split MP4s above a ready alternative.
+// Both tracks must be copyable under the primary's effective playback limits.
+func (c *Choice) LowerVirtual(formats []resolver.Format, above int, audioFailed bool) Choice {
+	if (!c.Virtual && !c.ready()) || c.Video.Height <= max(above, c.MinHeight) ||
+		!slices.Contains(c.profile.VideoCodecs, "h264") || !slices.Contains(c.profile.AudioCodecs, "aac") {
+		return Choice{}
+	}
+	p := *c.profile
+	p.MaxHeight, p.TargetHeight = c.MaxHeight, c.TargetHeight
+	if c.MaxBitrate > 0 {
+		p.bits = c.MaxBitrate
+	}
+	var files audioTracks
+	for i := range formats {
+		f := &formats[i]
+		if f.VideoCodec == "none" && f.Bitrate >= 0 && f.Bitrate <= p.bits && codec(f.AudioCodec) == "aac" &&
+			mp4File(f, true) && (!audioFailed || c.Audio == nil || !sameTrack(f, c.Audio)) {
+			files = append(files, f)
+		}
+	}
+	files.sort()
+	var best Choice
+	var bestRank rank
+	for i := range formats {
+		f := &formats[i]
+		if f.Height <= above || f.Height >= c.Video.Height || f.AudioCodec != "none" || sameTrack(f, &c.Video) ||
+			!p.allowsVideo(f) || codec(f.VideoCodec) != "h264" || !mp4File(f, false) {
+			continue
+		}
+		a := files.best(p.bits - f.Bitrate)
+		if a == nil {
+			continue
+		}
+		next := *c
+		next.Video, next.Audio = *f, a
+		next.Virtual, next.Remux = true, true
+		r := p.rank(&next, true, false)
+		if best.Name == "" || slices.Compare(r[:], bestRank[:]) < 0 {
+			best, bestRank = next, r
+		}
+	}
+	return best
+}
+
+func (c *Choice) ready() bool {
+	return !c.Remux && !c.TranscodeVideo && !c.TranscodeAudio
+}
+
+func mp4File(f *resolver.Format, audio bool) bool {
+	if (f.Protocol != "http" && f.Protocol != "https") || len(f.Fragments) != 0 {
+		return false
+	}
+	ext := strings.TrimPrefix(strings.ToLower(f.Ext), ".")
+	return ext == "mp4" || audio && ext == "m4a" || !audio && ext == "m4v"
+}
+
+func isManifest(f *resolver.Format, ext string) bool {
+	return f.Protocol == "m3u8" || f.Protocol == "dash" || ext == "m3u8" || ext == "mpd" || len(f.Fragments) != 0
 }
 
 func codec(raw string) string {
-	base, _, _ := strings.Cut(strings.ToLower(raw), ".")
+	base, suffix, _ := strings.Cut(strings.ToLower(raw), ".")
 	switch base {
 	case "avc1", "avc3":
 		return "h264"
@@ -265,8 +431,18 @@ func codec(raw string) string {
 		return "vp8"
 	case "av01":
 		return "av1"
+	case "ac-3":
+		return "ac3"
+	case "ec-3":
+		return "eac3"
 	case "mp4a":
-		return "aac"
+		object, _, _ := strings.Cut(suffix, ".")
+		switch object {
+		case "", "40", "66", "67", "68":
+			return "aac"
+		case "69", "6b":
+			return "mp3"
+		}
 	}
 	return base
 }
@@ -287,14 +463,14 @@ func (a audioTracks) best(remaining int64) *resolver.Format {
 	return a[i]
 }
 
-func (p profile) prepare(c *Choice, player, mode string, resize bool) bool {
+func (p *profile) prepare(c *Choice, player, mode string, resize bool) bool {
 	f := &c.Video
 	v, a := codec(f.VideoCodec), codec(f.AudioCodec)
 	if c.Audio != nil {
 		a = codec(c.Audio.AudioCodec)
 	}
 	ext := strings.TrimPrefix(strings.ToLower(f.Ext), ".")
-	manifest := f.Protocol == "m3u8" || f.Protocol == "dash" || ext == "m3u8" || ext == "mpd" || len(f.Fragments) != 0
+	manifest := isManifest(f, ext)
 	if !manifest && v == "" {
 		switch ext {
 		case "m4a", "aac", "wav", "mp3", "ogg", "opus", "flac":
@@ -318,9 +494,28 @@ func (p profile) prepare(c *Choice, player, mode string, resize bool) bool {
 	return true
 }
 
-type rank [5]int64
+// UnityRank compares actual outputs, not extractor promises. The input
+// selector has already applied profile limits and ranked within each tier.
+func UnityRank(route string, height int) int {
+	switch route {
+	case "progressive_mp4", "virtual_mp4", "cache":
+		if height >= 720 {
+			return 0
+		}
+		return 2
+	case "lazy_mp4":
+		if height >= 720 {
+			return 1
+		}
+		return 3
+	default:
+		return 4
+	}
+}
 
-func (p profile) rank(c Choice) rank {
+type rank [7]int64
+
+func (p *profile) rank(c *Choice, game, assemble bool) rank {
 	distance := int64(c.Video.Height - p.TargetHeight)
 	if distance < 0 {
 		distance = -distance
@@ -343,9 +538,24 @@ func (p profile) rank(c Choice) rank {
 	if c.Audio != nil {
 		bitrate += c.Audio.Bitrate
 	}
-	r := rank{distance, cost, remux, int64(c.Video.Height), -bitrate}
+	r := rank{0, distance, cost, remux, int64(c.Video.Height), -bitrate}
+	if game {
+		// Compare quality first among routes that can start progressively.
+		// A full-file assembly is a last resort, even when it only copies.
+		switch {
+		case c.Virtual:
+			r[3] = 2
+		case !c.ready():
+			r[3] = 3
+			if assemble {
+				r[0] = 1
+			}
+		case isManifest(&c.Video, strings.TrimPrefix(strings.ToLower(c.Video.Ext), ".")):
+			r[3] = 1
+		}
+	}
 	if p.PreferNoTranscode {
-		r[0], r[1] = r[1], r[0]
+		r[1], r[2] = r[2], r[1]
 	}
 	return r
 }
