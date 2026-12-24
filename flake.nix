@@ -8,13 +8,32 @@
   };
   outputs = { self, nixpkgs, intel-darwin, lorebook-src }:
     let
+      inherit (nixpkgs) lib;
       systems = [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
-    in {
-      devShells = nixpkgs.lib.genAttrs systems (system:
+      forSystem = system:
         let
           intel = system == "x86_64-darwin";
           pkgs = (if intel then intel-darwin else nixpkgs).legacyPackages.${system};
+        in {
+          inherit pkgs;
           compiler = if intel then pkgs.go_1_27 else pkgs.go;
+        };
+    in {
+      packages = lib.genAttrs systems (system:
+        let
+          inherit (forSystem system) pkgs compiler;
+          vrcvh = pkgs.callPackage ./packaging/package.nix {
+            buildGoModule = pkgs.buildGoModule.override { go = compiler; };
+            version = "unstable-${self.shortRev or self.dirtyShortRev or "local"}";
+          };
+        in {
+          inherit vrcvh;
+          default = vrcvh;
+        });
+
+      devShells = lib.genAttrs systems (system:
+        let
+          inherit (forSystem system) pkgs compiler;
           lb = pkgs.rustPlatform.buildRustPackage {
             pname = "lorebook";
             version = "0.1.2";
