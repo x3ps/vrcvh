@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=VRChat Video Helper
+Exec=vrcvh
+Icon=vrcvh
+Terminal=true
+Categories=AudioVideo;

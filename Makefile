@@ -6,7 +6,7 @@ WRAPPER := internal/installer/assets/yt-dlp.exe
 BUILD_VRCVH = CGO_ENABLED=0 go build $(GOFLAGS) $(if $(filter dist,$@),-ldflags "-X main.version=$${TAG#v}") -o "$(1)" ./cmd/vrcvh
 IMAGE_BUILD := nix build --no-link --print-out-paths --impure --file packaging/image.nix
 
-.PHONY: wrapper build windows check dist image image-archive
+.PHONY: wrapper build windows check dist image image-archive appimage
 
 wrapper:
 	mkdir -p $(dir $(WRAPPER))
@@ -65,6 +65,9 @@ image: build
 image-archive:
 	@test -f bin/vrcvh && test -x bin/vrcvh || { echo 'expected executable bin/vrcvh' >&2; exit 1; }
 	@$(IMAGE_BUILD)
+
+appimage:
+	@bash packaging/appimage.sh
 
 .PHONY: docs docs-serve
 DOCS_BASE_URL ?= https://x3ps.dev/vrcvh/

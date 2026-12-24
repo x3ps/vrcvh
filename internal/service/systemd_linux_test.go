@@ -12,6 +12,48 @@ import (
 	"vrcvh/internal/config"
 )
 
+func TestAppImageServiceInstallation(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(path, []byte("# defaults\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Dir(exe)
+	link := filepath.Join(dir, "AppDir")
+	if err := os.Symlink(root, link); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		image, appDir string
+		reject        bool
+	}{
+		{"/release/vrcvh.AppImage", root, true},
+		{"/release/vrcvh.AppImage", link, true},
+		{"", "", false},
+		{"", root, false},
+		{"/other.AppImage", "", false},
+		{"/other.AppImage", dir, false},
+		{"/other.AppImage", ".", false},
+		{"/other.AppImage", filepath.Join(dir, "missing"), false},
+	} {
+		t.Setenv("APPIMAGE", tc.image)
+		t.Setenv("APPDIR", tc.appDir)
+		got, err := installation(path)
+		if tc.reject {
+			if err == nil || !strings.Contains(err.Error(), "--appimage-extract") || !strings.Contains(err.Error(), "squashfs-root/AppRun service install") {
+				t.Fatalf("APPDIR=%q: expected permanent extraction instructions, got %v", tc.appDir, err)
+			}
+		} else if err != nil || got != exe {
+			t.Fatalf("APPIMAGE=%q APPDIR=%q: got %q, %v; want %q", tc.image, tc.appDir, got, err, exe)
+		}
+	}
+}
+
 func TestSystemctlWithoutToken(t *testing.T) {
 	dir := t.TempDir()
 	sh, err := exec.LookPath("sh")

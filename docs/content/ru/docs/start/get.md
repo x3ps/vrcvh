@@ -8,6 +8,36 @@ weight = 10
 
 Для x64 выберите `amd64`, для Apple Silicon и Linux ARM64 — `arm64`. Перед распаковкой сравните SHA-256 архива со строкой в `SHA256SUMS` из того же выпуска. В архиве только `vrcvh` (Linux и macOS) или `vrcvh.exe` (Windows), без медиапрограмм для сервера.
 
+## AppImage для Linux с серверными инструментами
+
+Для систем с glibc, например Ubuntu 22.04+, Debian 12+ или Fedora, выберите `vrcvh_<тег>_linux_<архитектура>.AppImage`. В него входят CLI, FFmpeg, ffprobe, yt-dlp, EJS и Deno. Сравните SHA-256 файла со строкой в `SHA256SUMS` этого выпуска, затем переименуйте файл в `vrcvh.AppImage`. Устанавливать Nix не нужно.
+
+```sh
+chmod +x vrcvh.AppImage
+./vrcvh.AppImage version
+```
+
+Без FUSE для каждого запуска используйте отдельный приватный временный каталог:
+
+```sh
+(
+  tmp=$(mktemp -d) || exit 1
+  trap 'rm -rf "$tmp"' EXIT
+  TMPDIR="$tmp" ./vrcvh.AppImage --appimage-extract-and-run version
+)
+```
+
+Для systemd один раз распакуйте образ в **новый приватный постоянный каталог**. Сохраните весь `squashfs-root`, включая `usr/bin/tools`. В дальнейших командах вместо `vrcvh` указывайте `squashfs-root/AppRun`. После настройки сервера установите пользовательскую службу с абсолютным путём к конфигурации:
+
+```sh
+image="$PWD/vrcvh.AppImage"
+mkdir -m 700 "$HOME/vrcvh-app" &&
+  cd "$HOME/vrcvh-app" &&
+  "$image" --appimage-extract &&
+  squashfs-root/AppRun service install --user \
+    --config "$HOME/.config/vrcvh/config.toml"
+```
+
 ## Если подходящей сборки нет
 
 На Linux или macOS установите Nix и включите `flakes` и `nix-command`. В корне [проекта](https://github.com/x3ps/vrcvh) выберите одну из команд. Для первой сборки нужен интернет.

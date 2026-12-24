@@ -59,7 +59,7 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -70,7 +70,7 @@ jobs:
           name: release-assets
           path: assets/
           digest-mismatch: error
-      - name: Build and test the native image
+      - name: Build and test the native container and AppImage
         id: image
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
@@ -89,13 +89,24 @@ jobs:
             [[ $platform == "linux/$ARCH 10001:10001" ]]
             version=$(docker run --rm --network none --read-only vrcvh:local version)
             [[ $version == "${TAG#v}" ]]
-            echo "path=$image" >> "$GITHUB_OUTPUT"
+            file=$(make -s appimage)
+            bash packaging/test-appimage.sh "$file" "$TAG"
+            printf 'path=%s\nappimage=%s\n' "$image" "$file" >> "$GITHUB_OUTPUT"
           SMOKE
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event_name == 'push'
         with:
           name: image-${{ matrix.arch }}
           path: ${{ steps.image.outputs.path }}
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+          overwrite: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push'
+        with:
+          name: appimage-${{ matrix.arch }}
+          path: ${{ steps.image.outputs.appimage }}
           if-no-files-found: error
           compression-level: 0
           retention-days: 3
@@ -125,6 +136,16 @@ jobs:
           name: image-arm64
           path: image-arm64/
           digest-mismatch: error
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: appimage-amd64
+          path: appimage-amd64/
+          digest-mismatch: error
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: appimage-arm64
+          path: appimage-arm64/
+          digest-mismatch: error
       - name: Verify assets and publish the versioned index before releasing
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
@@ -143,15 +164,28 @@ jobs:
             for file in "${archives[@]}" SHA256SUMS; do
               [[ -f $file && ! -L $file ]]
             done
-            sums=$(sha256sum "${archives[@]}")
-            [[ $sums == "$(<SHA256SUMS)" ]] || { echo 'Unexpected release checksums' >&2; exit 1; }
+            sha256sum "${archives[@]}" | cmp - SHA256SUMS || { echo 'Unexpected release checksums' >&2; exit 1; }
           )
           declare -A images refs
           for arch in amd64 arm64; do
             files=("image-$arch"/*)
             [[ ${#files[@]} == 1 && -f ${files[0]} && ! -L ${files[0]} ]]
             images[$arch]=${files[0]}
+
+            name="vrcvh_${TAG}_linux_${arch}.AppImage"
+            files=("appimage-$arch"/*)
+            [[ ${#files[@]} == 1 && ${files[0]} == "appimage-$arch/$name" ]]
+            [[ -f ${files[0]} && -s ${files[0]} && ! -L ${files[0]} ]]
+            mv "${files[0]}" assets/
+            archives+=("$name")
           done
+          (
+            cd assets
+            printf '%s\n' "${archives[@]}" | LC_ALL=C sort | xargs sha256sum > SHA256SUMS
+            sha256sum -c SHA256SUMS
+            files=(*)
+            [[ ${#files[@]} == 8 ]]
+          )
 
           commit=$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)
           [[ $commit == "$GITHUB_SHA" ]] || { echo 'Release tag moved' >&2; exit 1; }

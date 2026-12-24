@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH= cd -P "${0%/*}" && pwd -P)
+if [ -z "${SSL_CERT_FILE+x}" ] &&
+   [ ! -r /etc/ssl/certs/ca-certificates.crt ] &&
+   [ ! -r /etc/pki/tls/certs/ca-bundle.crt ] &&
+   [ ! -r /etc/ssl/cert.pem ]; then
+    export SSL_CERT_FILE="$root/usr/share/vrcvh/ca-bundle.crt"
+fi
+exec "$root/usr/bin/vrcvh" "$@"
