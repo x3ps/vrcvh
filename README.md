@@ -31,6 +31,8 @@ nix develop --no-update-lock-file . -c env TAG=v1.2.3-rc.1 make check dist
 
 If publishing fails, inspect the release and image tags. Delete only a confirmed incomplete draft, keep the Git tag and retry the failed job. Never replace a published release. If only promotion failed, rerun just `promote`.
 
+Review weekly Dependabot PRs manually. **Actions → Dependencies → Run workflow** scans for reachable vulnerabilities and lists available updates without changing the repository.
+
 ## Preview the website
 
 ```sh
