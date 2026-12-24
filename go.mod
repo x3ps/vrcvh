@@ -3,6 +3,7 @@ module vrcvh
 go 1.27.4
 
 require (
+	github.com/Eyevinn/mp4ff v0.65.0
 	github.com/bluenviron/gohlslib/v2 v2.2.8
 	github.com/gofrs/flock v0.13.0
 	github.com/pelletier/go-toml/v2 v2.2.4
