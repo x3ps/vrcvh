@@ -11,7 +11,7 @@ import (
 	"vrcvh/internal/api"
 )
 
-func parseArgs(args []string) (api.ResolveRequest, bool) {
+func parseArgs(args []string, respectPlayerHeight bool) (api.ResolveRequest, bool) {
 	in := api.ResolveRequest{Player: "avpro"}
 	var getURL, end bool
 	var format, allow string
@@ -65,7 +65,42 @@ func parseArgs(args []string) (api.ResolveRequest, bool) {
 	if strings.Contains(format, "[protocol^=http]") {
 		in.Player = "unity"
 	}
+	if respectPlayerHeight {
+		in.MaxHeight = playerHeight(format)
+	}
 	return in, getURL && allowedURL(in.URL, allow)
+}
+
+// Read only complete numeric upper bounds, never evaluate the format selector.
+func playerHeight(format string) int {
+	var limit int
+	for {
+		_, rest, ok := strings.Cut(format, "[")
+		if !ok {
+			return limit
+		}
+		filter, tail, ok := strings.Cut(rest, "]")
+		if !ok {
+			return limit
+		}
+		format = tail
+		value, ok := strings.CutPrefix(filter, "height<")
+		if !ok {
+			continue
+		}
+		value, inclusive := strings.CutPrefix(value, "=")
+		n, err := strconv.ParseUint(strings.TrimPrefix(value, "?"), 10, strconv.IntSize-1)
+		if err != nil {
+			continue
+		}
+		height := int(n)
+		if !inclusive {
+			height--
+		}
+		if height > 0 && (limit == 0 || height < limit) {
+			limit = height
+		}
+	}
 }
 
 func allowedURL(raw, allow string) bool {

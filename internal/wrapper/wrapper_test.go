@@ -13,13 +13,34 @@ func TestDisallowedArgs(t *testing.T) {
 		{"-g", "https://notyoutube.com", "--exp-allow", "youtube.com"}, {"-g", "https://youtube.com.invalid", "--exp-allow", "youtube.com"},
 		{"-g", "https://user@youtube.com"}, {"-g", "file:///tmp/other"}, {"-g", "https://"}, {"-g", src + "\n"}, {"-g", "https://youtube.com:70000"},
 	} {
-		if _, ok := parseArgs(argv); ok {
+		if _, ok := parseArgs(argv, true); ok {
 			t.Errorf("accepted %q", argv)
 		}
 	}
-	in, ok := parseArgs([]string{"-g", src + "&q=[protocol^=http]"})
-	if !ok || in.Player != "avpro" {
-		t.Error("URL changed player selection")
+	in, ok := parseArgs([]string{"-g", src + "&q=[protocol^=http][height<=360]"}, true)
+	if !ok || in.Player != "avpro" || in.MaxHeight != 0 {
+		t.Error("URL changed player selection or height")
+	}
+}
+
+func TestPlayerHeight(t *testing.T) {
+	for _, tc := range []struct {
+		format string
+		want   int
+	}{
+		{"(mp4/best)[height<=?720][height>=?64][width>=?64]", 720},
+		{"best[height<=1080]", 1080},
+		{"best[height<721]", 720},
+		{"best[height<1081][height<=720][height<=?2160]", 720},
+		{"best[height>=?720][width<=360][otherheight<=480]", 0},
+		{"best[height<=?][height<=-1][height<=+720][height<=0][height<1]", 0},
+		{"best[height<=720p][height<=720.5][height<=??720][height<=720", 0},
+		{"best[height<=18446744073709551616]", 0},
+		{"best[unknown=720][height<=bad][height<=480]", 480},
+	} {
+		if got := playerHeight(tc.format); got != tc.want {
+			t.Errorf("playerHeight(%q) = %d, want %d", tc.format, got, tc.want)
+		}
 	}
 }
 

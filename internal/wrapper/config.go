@@ -16,7 +16,8 @@ import (
 
 type Config struct {
 	Client struct {
-		Quality string `toml:"quality"`
+		Quality             string `toml:"quality"`
+		RespectPlayerHeight bool   `toml:"respect_player_height"`
 	} `toml:"client"`
 	Backends []Backend `toml:"backends"`
 }

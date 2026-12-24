@@ -73,6 +73,45 @@ token_env="WRAP_PRIMARY"`, s.URL), wrapperPlayback, tc.args...)
 	}
 }
 
+func TestWrapperHeightHint(t *testing.T) {
+	t.Setenv("WRAP_PRIMARY", "private-marker-primary")
+	for _, tc := range []struct {
+		name, setting string
+		args          []string
+		want          int
+	}{
+		{"default", "", []string{"-f", "best[protocol^=http][height<=?720]"}, 0},
+		{"disabled", "respect_player_height=false", []string{"--format=best[protocol^=http][height<=720]"}, 0},
+		{"enabled", "respect_player_height=true", []string{"-f", "best[protocol^=http][height<=?720]"}, 720},
+		{"exclusive", "respect_player_height=true", []string{"--format=best[protocol^=http][height<1081]"}, 1080},
+		{"unknown", "respect_player_height=true", []string{"--format", "best[protocol^=http][height>=720]"}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req map[string]any
+				if api.Decode(r, &req) != nil || req["url"] != wrapperSource || req["player"] != "unity" || req["quality"] != "default" {
+					t.Error("incorrect resolver request")
+				}
+				if tc.want == 0 {
+					if len(req) != 3 {
+						t.Error("unexpected fields in legacy request")
+					}
+				} else if len(req) != 4 || req["max_height"] != float64(tc.want) {
+					t.Errorf("expected only numeric max_height=%d as extra field", tc.want)
+				}
+				wrapperReply(w, wrapperPlayback)
+			}))
+			defer s.Close()
+			runWrapper(t, fmt.Sprintf(`[client]
+%s
+[[backends]]
+name="primary"
+url=%q
+token_env="WRAP_PRIMARY"`, tc.setting, s.URL), wrapperPlayback, append([]string{"-g", wrapperSource}, tc.args...)...)
+		})
+	}
+}
+
 func TestWrapperFailover(t *testing.T) {
 	t.Setenv("WRAP_PRIMARY", "private-marker-primary")
 	t.Setenv("WRAP_SECONDARY", "private-marker-secondary")

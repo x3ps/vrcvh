@@ -31,10 +31,6 @@ func resolve(ctx context.Context, args []string, configPath string) (string, err
 	if len(args) == 1 && args[0] == "--version" {
 		return "VRCVH wrapper 0.1.0", nil
 	}
-	in, ok := parseArgs(args)
-	if !ok {
-		return "", errors.New("unsupported invocation or disallowed URL")
-	}
 	data, err := os.ReadFile(configPath)
 	if err != nil {
 		return "", errors.New("cannot read vrcvh.toml beside the wrapper")
@@ -42,6 +38,10 @@ func resolve(ctx context.Context, args []string, configPath string) (string, err
 	cfg, err := ParseConfig(data)
 	if err != nil {
 		return "", err
+	}
+	in, ok := parseArgs(args, cfg.Client.RespectPlayerHeight)
+	if !ok {
+		return "", errors.New("unsupported invocation or disallowed URL")
 	}
 	in.Quality = cfg.Client.Quality
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)

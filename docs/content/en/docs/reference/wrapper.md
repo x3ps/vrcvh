@@ -56,12 +56,17 @@ connect_timeout = "3s"
 | Path | Type · default | Meaning |
 |---|---|---|
 | `client.quality` | string · `default` | Nonblank profile name sent to every server. Choose a [profile]({{< relref "/docs/reference/settings" >}}) each server knows. |
+| `client.respect_player_height` | boolean · `false` | Set to `true` in `[client]` to cap the server's target at the game's numeric height limit. Server rules and profile limits always apply. |
 | `backends` | array of tables · required | One or more `[[backends]]` entries. |
 | `backends.name` | string · required | Nonblank, unique, case-sensitive label. |
 | `backends.url` | string · required | HTTPS origin; HTTP only on loopback. Optional port 1–65535. No credentials, query, fragment or path beyond `/`. |
 | `backends.token_env` | string · required | Environment variable name `[A-Za-z_][A-Za-z0-9_]*`. Unique ignoring case, including on Proton. |
 | `backends.priority` | integer · `0` | Ascending, including negative values. Ties keep file order. |
 | `backends.connect_timeout` | string · `3s` | Positive Go duration, e.g. `500ms` or `2.5s`. Limits dialing and the TLS handshake, not playback. |
+
+By default the game’s `[height<=?720]` does not override the 1080p target. With the option enabled, `[height<=?720]`, `[height<=720]` and `[height<721]` in `-f` or `--format` all send `max_height = 720`. No recognized ceiling means no extra field. The expression itself is neither executed nor forwarded. **Upgrade the server first:** older servers reject the new field. Older adapters continue to work.
+
+The server budgets 18 seconds for game resolution. It aims to finish the main attempt by 15 seconds, including up to 9 seconds for MP4 indexing, leaving time for an alternative. These are preparation limits, not guarantees of startup speed or player support.
 
 ## When the next server is tried
 
