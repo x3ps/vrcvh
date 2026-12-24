@@ -52,7 +52,8 @@
           image = with pkgs; [ docker-client docker-compose skopeo ];
         in {
           build = shell build;
-          test = shell (build ++ media ++ [ pkgs.stdenv.cc ]);
+          test = shell (build ++ media ++ [ pkgs.stdenv.cc ]
+            ++ lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.caddy);
           audit = shell (base ++ [ pkgs.govulncheck pkgs.curl ]);
           lint = shell [ pkgs.actionlint pkgs.gnumake pkgs.git ];
           docs = shell docs;
