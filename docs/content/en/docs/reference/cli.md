@@ -47,11 +47,15 @@ Everything below through **History** calls the authenticated private API. **Only
 
 | Syntax | Effect and options | Example |
 |---|---|---|
-| `vrcvh inspect URL [--player NAME] [--resolve]` | Show matching rules, route and cache policy without fetching the source. `--resolve` also extracts metadata and explains format selection, without issuing a ticket. | `vrcvh inspect https://media.example.org/clip.mp4 --resolve` |
+| `vrcvh inspect URL [--player NAME] [--resolve]` | Show policy without fetching the source. `--resolve` extracts metadata and shows a **preliminary** route (`stage: preliminary`). It does not prepare playback or issue a ticket. | `vrcvh inspect https://media.example.org/clip.mp4 --resolve` |
 | `vrcvh resolve URL [--player NAME] [--quality NAME]` | Open a session and print a **private** playback URL. JSON also includes `session_id` and `expires_at`. Initial start window: two minutes. | `vrcvh resolve https://media.example.org/clip.mp4 --player unity --quality low` |
 | `vrcvh status` | Read readiness, session count, pause state, bandwidth, space and available profiles. | `vrcvh status` |
 | `vrcvh stats` | Show status and cumulative resolution count, independent of history. | `vrcvh stats` |
-| `vrcvh sessions [--limit N] [--cursor CURSOR]` | List active sessions, readers and expiry. The CLI accepts both flags, but this endpoint returns **all** sessions without pagination. | `vrcvh sessions` |
+| `vrcvh sessions [--limit N] [--cursor CURSOR]` | List **all** active sessions without pagination, including readers, expiry, actual `route`, known `height` and optional `fallback_reason` such as `range_unavailable` or `preparation_timeout`. | `vrcvh sessions` |
+
+`inspect --resolve` predicts a route: `virtual_mp4` means separate tracks were selected. Check `sessions` for the actual route: `progressive_mp4` is MP4 with sound, verified range reads and a front index, `virtual_mp4` is fully indexed MP4, `lazy_mp4` is on-demand MP4 for Unity and `lazy_hls` is local on-demand HLS for AVPro. `native_hls` uses the source playlist and `cache` uses a ready copy. `direct` alone does not confirm seek support.
+
+For a 504, temporarily set `logging.level = "debug"` and compare stages of the same operation: page, extraction, track probes, index and fallback. For streams, check the range or segment number, time to first byte, bytes sent and cancellation. A 206 status does not prove complete delivery. The server sees HTTP, not `SetTime` calls: if the player continues one sequential GET, the server cannot tell where the slider moved or which frame appeared.
 
 ## Library
 

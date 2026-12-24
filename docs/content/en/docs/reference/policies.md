@@ -193,12 +193,20 @@ prefer_no_transcode = true
 | `quality.profiles.<name>.audio_codecs` | String array, required | Nonempty unique subset of `aac`, `opus`, `vorbis`, `mp3`, `ac3`, `eac3`. |
 | `quality.profiles.<name>.hdr` | Boolean, `false` | Allow HDR candidates, not a requirement or conversion request. |
 | `quality.profiles.<name>.cached_higher` | String, required | Above target: `accept`, `transcode` toward target, or `download` to skip that copy. |
-| `quality.profiles.<name>.cached_lower` | String, required | Below target: `accept`, `upgrade` to use it and request improvement when eligible, or `download` to skip it. |
+| `quality.profiles.<name>.cached_lower` | String, required | Below target: `accept` or `upgrade` allows the copy as a fallback for game playback. `download` skips it during online selection. |
 | `quality.profiles.<name>.prefer_no_transcode` | Boolean, `false` | Rank encoding cost ahead of distance from target instead of after it. |
 
-The selector reserves 20% of each applicable `bandwidth.upload` and `bandwidth.stream` limit for overhead. Download limits do not set quality. Known heights outside the profile are excluded **before** resizing. Codec lists are not preference orders. Player and container support still matter; conversion requires permission to encode H.264 or AAC for the affected track. Ties favor no remux, then lower height, then higher bitrate. No fit gives `no_compatible_format`.
+The lowest positive ceiling from the selected profile, `rules.max_height` and any enabled [player hint]({{< relref "/docs/reference/wrapper" >}}) also caps the target. It never lowers `min_height`. The selector counts video and audio together and reserves 20% of each applicable `bandwidth.upload` and `bandwidth.stream` limit for overhead. Download limits do not set quality. Codec lists are not preference orders. Conversion requires permission to encode H.264 or AAC for the affected track.
 
-Automatic upgrades exclude imports, local-only actions and media ineligible for automatic persistence. If extraction fails, the server can reconsider cached copies as `accept` without relaxing playback limits.
+For **Unity**, within the profile and cache rules, prefer compatible HD: a ready copy, MP4 with sound and a front index, or fully indexed MP4. For example, verified 720p can beat on-demand fragmented 1080p, but that 1080p beats 360p. The server checks an actual 206 response and sample tables; a `.mp4` extension is not enough. It checks at most two track pairs and two combined candidates before issuing a link. This does not guarantee seeking on a particular decoder.
+
+For **AVPro**, at equal quality prefer a file with sound, then native HLS, then separate H.264 and AAC. With suitable indexes AVPro gets local HLS without padding. The server does not switch the world's player or send HLS to Unity. `transcode.mode = "always"` still requires processing. No fit gives `no_compatible_format`.
+
+Of the 18 seconds available for startup, 15 are for primary preparation, including up to 9 for indexing across attempts. The final 3 seconds are for fallback. If a ready local copy is held, the last second is reserved for returning it. On repeat playback the server may reuse extraction results in memory for up to 10 seconds for the same URL, access and network route. Rules are checked again and playback links are independent.
+
+For transient read failures the server can retry the source request up to twice within the remaining time. If a changed file or corrupt fragment breaks an issued link, reopen the original URL: switching formats under an existing link is unsafe.
+
+A ready target or accepted higher copy starts immediately. For an online video with alternatives, both `accept` and `upgrade` keep a lower copy available while the server tries to start a better one. It won't download an equal copy or queue a second download just to improve quality. Direct files, imports, `serve_local` and `cache_only` do not trigger this search. If the source is offline, even `download` copies can be reconsidered, never bypassing access or playback limits. Explicit jobs and the web player retain their separate policies.
 
 ## Rate maps
 
