@@ -26,15 +26,20 @@ jobs:
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - name: Check Linux package and NixOS service
+        run: nix develop --no-update-lock-file . -c nix flake check --no-update-lock-file -L
       - name: Report unavailable Dependency Review
         if: github.event_name == 'pull_request' && github.event.repository.private && vars.DEPENDENCY_REVIEW_ENABLED != 'true'
         run: echo 'Dependency Review is unavailable for this private repository.' >> "$GITHUB_STEP_SUMMARY"
-      - name: Check Intel macOS shell compatibility
+      - name: Evaluate packages and Intel macOS shell
         shell: bash
         run: |
           set -euo pipefail
           jq -e '.nodes["intel-darwin"].original.ref == "nixpkgs-26.05-darwin"' flake.lock
           nix eval --no-update-lock-file --raw .#devShells.x86_64-darwin.default.drvPath
+          for system in x86_64-linux aarch64-linux x86_64-darwin aarch64-darwin; do
+            nix eval --no-update-lock-file --raw ".#packages.$system.default.drvPath"
+          done
       - name: Test and package
         env:
           TAG: ${{ inputs.tag || 'v0.0.0-ci' }}
