@@ -19,6 +19,16 @@ nix develop --no-update-lock-file . -c make windows  # bin/vrcvh.exe for Windows
 
 Both targets embed the Windows x64 adapter. The first build needs network access. For an unpacked source archive, replace `.` with `path:.`. **Keep secrets, private configuration, profiles and runtime data outside the checkout**: a path flake can copy even ignored files to the Nix store.
 
+## Checks and releases
+
+On Linux, run the same checks and packaging as CI without publishing:
+
+```sh
+nix develop --no-update-lock-file . -c env TAG=v1.2.3-rc.1 make check dist
+```
+
+`bin/dist/` contains five archives and `SHA256SUMS`.
+
 ## Preview the website
 
 ```sh

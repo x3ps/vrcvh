@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ !inputs.tag }}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - name: Report unavailable Dependency Review
+        if: github.event_name == 'pull_request' && github.event.repository.private && vars.DEPENDENCY_REVIEW_ENABLED != 'true'
+        run: echo 'Dependency Review is unavailable for this private repository.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Check Intel macOS shell compatibility
+        shell: bash
+        run: |
+          set -euo pipefail
+          jq -e '.nodes["intel-darwin"].original.ref == "nixpkgs-26.05-darwin"' flake.lock
+          nix eval --no-update-lock-file --raw .#devShells.x86_64-darwin.default.drvPath
+      - name: Test and package
+        env:
+          TAG: ${{ inputs.tag || 'v0.0.0-ci' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          nix develop --no-update-lock-file . -c make check dist
+          git diff --exit-code -- go.mod go.sum flake.lock
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.tag != ''
+        with:
+          name: release-assets
+          path: bin/dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+          overwrite: true
+
+  dependency-review:
+    if: github.event_name == 'pull_request' && (!github.event.repository.private || vars.DEPENDENCY_REVIEW_ENABLED == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: moderate
+          comment-summary-in-pr: never

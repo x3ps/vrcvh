@@ -5,7 +5,7 @@ WRAPPER := internal/installer/assets/yt-dlp.exe
 
 BUILD_VRCVH = CGO_ENABLED=0 go build $(GOFLAGS) $(if $(filter dist,$@),-ldflags "-X main.version=$${TAG#v}") -o "$(1)" ./cmd/vrcvh
 
-.PHONY: wrapper build windows dist image
+.PHONY: wrapper build windows check dist image
 
 wrapper:
 	mkdir -p $(dir $(WRAPPER))
@@ -16,6 +16,15 @@ build: wrapper
 
 windows: wrapper
 	GOOS=windows GOARCH=amd64 $(call BUILD_VRCVH,bin/vrcvh.exe)
+
+check: wrapper
+	go mod tidy -diff
+	go mod download
+	go mod verify
+	go vet ./...
+	go test ./...
+	actionlint
+	bash packaging/test-release-tag.sh
 
 dist: wrapper
 	@bash packaging/release-tag.sh "$${TAG-}" >/dev/null; \
