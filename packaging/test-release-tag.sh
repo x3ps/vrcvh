@@ -20,6 +20,7 @@ expect() {
 expect stable v1.2.3
 expect stable v0.0.0
 expect prerelease v1.2.3-rc.1
+expect prerelease v0.0.1-alpha.1
 expect prerelease v1.2.3-beta
 expect prerelease v1.2.3-0.01a.a-b
 printf -v suffix '%0121d' 0

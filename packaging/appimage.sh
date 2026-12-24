@@ -16,7 +16,9 @@ grep -Fxq $'\tbuild\tGOARCH='"$arch" <<<"$info"
 version=$(bin/vrcvh version)
 [[ $version == "${TAG#v}" ]] || { echo "bin/vrcvh version does not match $TAG" >&2; exit 1; }
 
-inputs=$(nix build --no-link --print-out-paths --impure --file packaging/appimage.nix)
+link=(--no-link)
+if [[ -n ${APPIMAGE_ROOT-} ]]; then link=(--out-link "$APPIMAGE_ROOT"); fi
+inputs=$(nix build "${link[@]}" --print-out-paths --impure --file packaging/appimage.nix)
 tmp=$(mktemp -d "$PWD/bin/.appimage.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 appdir=$tmp/AppDir

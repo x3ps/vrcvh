@@ -14,23 +14,29 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.ref }}
+  group: ci-${{ inputs.tag && github.run_id || github.ref }}-${{ github.event_name }}
   cancel-in-progress: ${{ !inputs.tag }}
 
 jobs:
-  check:
+  test:
+    uses: ./.github/workflows/go.yml
+    with:
+      goal: test
+
+  race:
+    uses: ./.github/workflows/go.yml
+    with:
+      goal: race
+
+  lint:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
-      - name: Check Linux package and NixOS service
-        run: nix develop --no-update-lock-file . -c nix flake check --no-update-lock-file -L
-      - name: Report unavailable Dependency Review
-        if: github.event_name == 'pull_request' && github.event.repository.private && vars.DEPENDENCY_REVIEW_ENABLED != 'true'
-        run: echo 'Dependency Review is unavailable for this private repository.' >> "$GITHUB_STEP_SUMMARY"
+      - run: nix develop --no-update-lock-file .#lint -c make lint
       - name: Evaluate packages and Intel macOS shell
         shell: bash
         run: |
@@ -40,26 +46,169 @@ jobs:
           for system in x86_64-linux aarch64-linux x86_64-darwin aarch64-darwin; do
             nix eval --no-update-lock-file --raw ".#packages.$system.default.drvPath"
           done
-      - name: Test and package
-        env:
-          TAG: ${{ inputs.tag || 'v0.0.0-ci' }}
+
+  nix:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - name: Check Linux package and NixOS service
+        run: nix flake check --no-update-lock-file -L
+
+  scan:
+    uses: ./.github/workflows/dependencies.yml
+    with:
+      scan-only: true
+
+  dist:
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [linux/amd64, linux/arm64, darwin/amd64, darwin/arm64, windows/amd64]
+    uses: ./.github/workflows/go.yml
+    with:
+      goal: dist
+      target: ${{ matrix.target }}
+      tag: ${{ inputs.tag || 'v0.0.0-ci' }}
+
+  smoke:
+    needs: dist
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            target: windows-amd64
+          - runner: macos-15
+            target: darwin-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    env:
+      TAG: ${{ inputs.tag || 'v0.0.0-ci' }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-${{ matrix.target }}
+          digest-mismatch: error
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = $env:TAG.Substring(1)
+          $file = "vrcvh_$($env:TAG)_windows_amd64.zip"
+          $hash = (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ((Get-Content SHA256SUMS -Raw).TrimEnd() -cne "$hash  $file") { throw 'Checksum mismatch' }
+          Expand-Archive -LiteralPath $file -DestinationPath cli
+          if ((& .\cli\vrcvh.exe version) -cne $version -or $LASTEXITCODE) { throw 'Wrong version' }
+          if ((& .\cli\vrcvh.exe --version) -cne "vrcvh version $version" -or $LASTEXITCODE) { throw 'Wrong --version' }
+      - if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
-          nix develop --no-update-lock-file . -c make check dist
-          git diff --exit-code -- go.mod go.sum flake.lock
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: inputs.tag != ''
+          [[ $(uname -m) == arm64 ]]
+          file="vrcvh_${TAG}_darwin_arm64.tar.gz"
+          shasum -a 256 "$file" | cmp - SHA256SUMS
+          tar -xzf "$file" vrcvh
+          [[ $(./vrcvh version) == "${TAG#v}" ]]
+          [[ $(./vrcvh --version) == "vrcvh version ${TAG#v}" ]]
+
+  native:
+    if: inputs.tag != ''
+    needs: dist
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    env:
+      TAG: ${{ inputs.tag }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: release-assets
-          path: bin/dist/
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        id: cache
+        with:
+          primary-key: appimage-${{ runner.arch }}-${{ hashFiles('flake.lock', 'packaging/appimage.nix', 'packaging/appimage/**', 'docs/static/favicon.svg') }}
+          gc-max-store-size: 0
+          save: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-linux-${{ matrix.arch }}
+          path: dist-linux-${{ matrix.arch }}
+          digest-mismatch: error
+      - name: Load and test the release image and Compose service
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash packaging/release-assets.sh extract
+          nix develop --no-update-lock-file .#image -c bash packaging/test-image.sh
+      - name: Package and test the same CLI on Ubuntu 22.04
+        shell: bash
+        env:
+          APPIMAGE_ROOT: ${{ runner.temp }}/appimage-dependencies
+          CACHE_HIT: ${{ steps.cache.outputs.hit }}
+        run: |
+          set -euo pipefail
+          echo "AppImage $ARCH dependency cache hit: $CACHE_HIT" >> "$GITHUB_STEP_SUMMARY"
+          nix develop --no-update-lock-file .#image -c bash -euo pipefail -s <<'SMOKE'
+            file=$(make -s appimage)
+            bash packaging/test-appimage.sh "$file" "$TAG"
+          SMOKE
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.arch }}
+          path: bin/image-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
           compression-level: 0
-          retention-days: 3
+          retention-days: 14
+          overwrite: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: appimage-${{ matrix.arch }}
+          path: bin/appimage/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+          overwrite: true
+
+  assets:
+    if: inputs.tag != ''
+    needs: native
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: '{dist,appimage}-*'
+          digest-mismatch: error
+      - name: Assemble verified archives and AppImages
+        env:
+          TAG: ${{ inputs.tag }}
+        run: bash packaging/release-assets.sh assemble
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: assets/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
           overwrite: true
 
   dependency-review:
-    if: github.event_name == 'pull_request' && (!github.event.repository.private || vars.DEPENDENCY_REVIEW_ENABLED == 'true')
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:

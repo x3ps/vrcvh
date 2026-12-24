@@ -2,6 +2,7 @@ name: Documentation
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -11,7 +12,8 @@ permissions:
 jobs:
   build:
     if: github.event_name == 'pull_request' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
       pages: read
@@ -26,12 +28,12 @@ jobs:
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
       - name: Check documentation
         if: github.event_name == 'pull_request'
-        run: nix develop --no-update-lock-file . -c make docs
+        run: nix develop --no-update-lock-file .#docs -c make docs
       - name: Build for Pages
         if: github.event_name != 'pull_request'
         env:
           PAGES_URL: ${{ steps.pages.outputs.base_url }}
-        run: nix develop --no-update-lock-file . -c make docs DOCS_BASE_URL="${PAGES_URL%/}/"
+        run: nix develop --no-update-lock-file .#docs -c make docs DOCS_BASE_URL="${PAGES_URL%/}/"
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         if: github.event_name != 'pull_request'
         with:
@@ -40,8 +42,10 @@ jobs:
   deploy:
     if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
+      contents: read
       pages: write
       id-token: write
     environment:
@@ -51,5 +55,14 @@ jobs:
       group: pages
       cancel-in-progress: false
     steps:
+      - name: Skip superseded builds
+        id: head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$BRANCH" --jq .object.sha)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        if: steps.head.outputs.sha == github.sha
         id: deployment

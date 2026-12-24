@@ -2,7 +2,7 @@ let
   flake = builtins.getFlake (toString ../.);
   pkgs = flake.inputs.nixpkgs.legacyPackages.${builtins.currentSystem};
   inherit (pkgs) dockerTools lib;
-  runtime = with pkgs; [ ffmpeg-full yt-dlp deno curl ];
+  runtime = with pkgs; [ ffmpeg-headless yt-dlp deno curl ];
   application = pkgs.runCommand "vrcvh-runtime" {} ''
     install -Dm755 ${../bin/vrcvh} $out/bin/vrcvh
     mkdir -p $out/etc
@@ -12,6 +12,7 @@ let
 in dockerTools.buildLayeredImage {
   name = "vrcvh";
   tag = "local";
+  maxLayers = 10;
   contents = [ application dockerTools.caCertificates ];
   extraCommands = ''
     mkdir -p etc/vrcvh var/lib/vrcvh var/cache/vrcvh var/tmp/vrcvh run/vrcvh-key tmp

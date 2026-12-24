@@ -16,7 +16,7 @@
           pkgs = (if intel then intel-darwin else nixpkgs).legacyPackages.${system};
         in {
           inherit pkgs;
-          compiler = if intel then pkgs.go_1_27 else pkgs.go;
+          compiler = intel-darwin.legacyPackages.${system}.go_1_27;
         };
     in {
       packages = lib.genAttrs systems (system:
@@ -44,13 +44,26 @@
             nativeBuildInputs = [ pkgs.git pkgs.pkg-config ];
             buildInputs = [ pkgs.sqlite ];
           };
-        in { default = pkgs.mkShell {
-          packages = with pkgs; [ compiler gopls gnumake git sqlite ffmpeg-full yt-dlp deno curl jq lb pkg-config stdenv.cc hugo pagefind ]
-            ++ lib.optionals stdenv.hostPlatform.isLinux [
-              docker-client docker-compose systemd caddy actionlint govulncheck zip unzip
-            ];
-          GOTOOLCHAIN = "local";
-        }; });
+          shell = packages: pkgs.mkShellNoCC { inherit packages; GOTOOLCHAIN = "local"; };
+          base = with pkgs; [ compiler gnumake git jq ];
+          build = with pkgs; base ++ [ zip unzip gnutar gzip ];
+          media = with pkgs; [ ffmpeg-full yt-dlp deno curl ];
+          docs = with pkgs; [ hugo pagefind gnumake ];
+          image = with pkgs; [ docker-client docker-compose skopeo ];
+        in {
+          build = shell build;
+          test = shell (build ++ media ++ [ pkgs.stdenv.cc ]);
+          audit = shell (base ++ [ pkgs.govulncheck pkgs.curl ]);
+          lint = shell [ pkgs.actionlint pkgs.gnumake pkgs.git ];
+          docs = shell docs;
+          default = pkgs.mkShell {
+            packages = with pkgs; build ++ media ++ docs ++ [ gopls sqlite lb pkg-config stdenv.cc ]
+              ++ lib.optionals stdenv.hostPlatform.isLinux (image ++ [ systemd caddy actionlint govulncheck ]);
+            GOTOOLCHAIN = "local";
+          };
+        } // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          image = shell (base ++ image ++ [ pkgs.curl ]);
+        });
 
       nixosModules.default = import ./packaging/nixos-module.nix { inherit self; };
 

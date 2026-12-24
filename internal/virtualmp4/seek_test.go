@@ -161,11 +161,16 @@ func TestLazyMetadataRecovery(t *testing.T) {
 	for l.parts[i].audioEnd <= 2 {
 		i++
 	}
-	if _, err := l.part(t.Context(), i); !errors.Is(err, io.ErrUnexpectedEOF) || !IsAudioError(err) || l.Failed() {
-		t.Fatal("audio interruption retired output", err)
+	// An audio error can cancel its sibling before video validation starts.
+	// Establish the warm video entry before testing recovery of the pair.
+	if _, err := l.tracks[0].metadata(t.Context(), i, false); err != nil {
+		t.Fatal(err)
 	}
 	video := v.Source.(*loggedSource)
 	before := len(video.reads)
+	if _, err := l.part(t.Context(), i); !errors.Is(err, io.ErrUnexpectedEOF) || !IsAudioError(err) || l.Failed() {
+		t.Fatal("audio interruption retired output", err)
+	}
 	if _, err := l.part(t.Context(), i); err != nil || len(video.reads) != before {
 		t.Fatal("retry lost validated video metadata", err)
 	}

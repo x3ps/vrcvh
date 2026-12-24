@@ -4,36 +4,23 @@ on:
   schedule:
     - cron: '17 7 * * 1'
   workflow_dispatch:
-  pull_request:
+  workflow_call:
+    inputs:
+      scan-only:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   vulnerabilities:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
-      - name: Scan Linux and Windows code
-        shell: bash
-        run: |
-          set -euo pipefail
-          nix develop --no-update-lock-file . -c bash -euo pipefail -s <<'SCAN'
-            make wrapper
-            status=0
-            echo 'Linux'
-            govulncheck ./... || status=$?
-            echo 'Windows'
-            GOOS=windows GOARCH=amd64 CGO_ENABLED=0 govulncheck ./... || status=$?
-            exit "$status"
-          SCAN
+    uses: ./.github/workflows/go.yml
+    with:
+      goal: scan
 
   outdated:
-    if: github.event_name != 'pull_request'
+    if: ${{ !inputs.scan-only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -47,4 +34,4 @@ jobs:
           set -euo pipefail
           echo '~~~text' >> "$GITHUB_STEP_SUMMARY"
           trap 'echo "~~~" >> "$GITHUB_STEP_SUMMARY"' EXIT
-          nix develop --no-update-lock-file . -c bash packaging/check-updates.sh | tee -a "$GITHUB_STEP_SUMMARY"
+          nix develop --no-update-lock-file .#audit -c bash packaging/check-updates.sh | tee -a "$GITHUB_STEP_SUMMARY"

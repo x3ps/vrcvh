@@ -21,17 +21,21 @@ Both targets embed the Windows x64 adapter. The first build needs network access
 
 ## Checks and releases
 
-On Linux, run the same checks and packaging as CI without publishing:
+On Linux, run the Go tests, lint checks and packaging without publishing. Run the race detector and vulnerability scans separately:
 
 ```sh
 nix develop --no-update-lock-file . -c env TAG=v1.2.3-rc.1 make check dist
+nix develop --no-update-lock-file .#test -c make race
+nix develop --no-update-lock-file .#audit -c make scan
 ```
 
-`bin/dist/` contains five archives and `SHA256SUMS`. **Actions → Release → Run workflow** also tests the containers and CLI AppImages on native Linux amd64 and arm64 without publishing. On GitHub Releases, `SHA256SUMS` covers the five archives and both AppImages. Each AppImage includes FFmpeg, ffprobe, yt-dlp with EJS and Deno. See [Linux setup and service installation](https://x3ps.dev/vrcvh/docs/start/get/).
+`bin/dist/` contains five archives and `SHA256SUMS`. Add `DIST_TARGET=linux/arm64` to `make dist` to replace this output with one target. **Actions → Release → Run workflow** also tests the containers, Compose service and CLI AppImages on native Linux amd64 and arm64 without publishing. Each AppImage includes FFmpeg, ffprobe, yt-dlp with EJS and Deno. See [Linux setup and service installation](https://x3ps.dev/vrcvh/docs/start/get/).
+
+Download all eight release files into an empty directory and run `sha256sum -c SHA256SUMS` there. For one file, compare its `sha256sum` with the matching line in `SHA256SUMS`. To pull the public container without relying on a mutable tag, copy the full `ghcr.io/x3ps/vrcvh@sha256:…` reference from the release notes and pass it to `docker pull`.
 
 Only a pushed `vMAJOR.MINOR.PATCH` tag, optionally followed by a SemVer prerelease suffix, publishes to GitHub Releases and `ghcr.io/x3ps/vrcvh`. Prereleases never advance `latest`.
 
-If publishing fails, inspect the release and image tags. Delete only a confirmed incomplete draft, keep the Git tag and retry the failed job. Never replace a published release. If only promotion failed, rerun just `promote`.
+If publishing fails, inspect the tag, image digests and draft. For a transient failure, **re-run failed jobs in the same run**. Only a matching index and that run's own draft with verified uploads can be reused. Do not delete drafts, move tags or replace published files. If the code needs a fix, use a new version. If only promotion failed, rerun just `promote`.
 
 Review weekly Dependabot PRs manually. **Actions → Dependencies → Run workflow** scans for reachable vulnerabilities and lists available updates without changing the repository.
 

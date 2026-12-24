@@ -2,15 +2,26 @@ SHELL := bash
 .SHELLFLAGS := -eu -o pipefail -c
 GOFLAGS := -trimpath -buildvcs=false
 WRAPPER := internal/installer/assets/yt-dlp.exe
+TARGETS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64
+export GOTOOLCHAIN := local
 
 BUILD_VRCVH = CGO_ENABLED=0 go build $(GOFLAGS) $(if $(filter dist,$@),-ldflags "-X main.version=$${TAG#v}") -o "$(1)" ./cmd/vrcvh
 IMAGE_BUILD := nix build --no-link --print-out-paths --impure --file packaging/image.nix
 
-.PHONY: wrapper build windows check dist image image-archive appimage
+.PHONY: wrapper build windows check test lint race scan dist image image-archive appimage
+
+define CHECK_BINARY
+info=$$(go version -m "$(1)"); \
+[[ $${info%%$$'\n'*} == "$(1): go$$(awk '/^go / {print $$2}' go.mod)" ]]; \
+grep -Fxq $$'\tbuild\tGOOS='"$(2)" <<<"$$info"; \
+grep -Fxq $$'\tbuild\tGOARCH='"$(3)" <<<"$$info"; \
+grep -Fxq $$'\tbuild\tCGO_ENABLED=0' <<<"$$info"
+endef
 
 wrapper:
 	mkdir -p $(dir $(WRAPPER))
 	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build $(GOFLAGS) -o $(WRAPPER) ./cmd/wrapper
+	@$(call CHECK_BINARY,$(WRAPPER),windows,amd64)
 
 build: wrapper
 	$(call BUILD_VRCVH,bin/vrcvh)
@@ -18,28 +29,48 @@ build: wrapper
 windows: wrapper
 	GOOS=windows GOARCH=amd64 $(call BUILD_VRCVH,bin/vrcvh.exe)
 
-check: wrapper
+check: test lint
+
+test: wrapper
 	go mod tidy -diff
 	go mod download
 	go mod verify
 	go vet ./...
 	go test ./...
-	actionlint
+
+race: wrapper
+	go test -race ./internal/{server,cache,bandwidth,manifest,resolver,virtualmp4}
+
+scan: wrapper
+	@status=0; for target in $(TARGETS); do \
+		echo "Scanning $$target"; \
+		GOOS=$${target%/*} GOARCH=$${target#*/} CGO_ENABLED=0 govulncheck ./... || status=$$?; \
+	done; exit $$status
+
+lint:
+	actionlint .github/workflows/*.yml
 	bash packaging/test-release-tag.sh
 
 dist: wrapper
 	@bash packaging/release-tag.sh "$${TAG-}" >/dev/null; \
+	targets=($(TARGETS)); \
+	if [[ -n $${DIST_TARGET-} ]]; then \
+		valid=false; for target in "$${targets[@]}"; do \
+			if [[ $$target == "$$DIST_TARGET" ]]; then valid=true; fi; \
+		done; \
+		$$valid || { echo "Unknown DIST_TARGET: $$DIST_TARGET" >&2; exit 1; }; \
+		targets=("$$DIST_TARGET"); \
+	fi; \
 	tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 	mkdir "$$tmp/dist"; \
 	archives=(); \
-	for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do \
+	host=$$(go env GOHOSTOS)/$$(go env GOHOSTARCH); \
+	for target in "$${targets[@]}"; do \
 		os=$${target%/*}; arch=$${target#*/}; \
 		exe=vrcvh; if [[ $$os == windows ]]; then exe=vrcvh.exe; fi; \
 		GOOS=$$os GOARCH=$$arch $(call BUILD_VRCVH,$$tmp/$$exe); \
-		info=$$(go version -m "$$tmp/$$exe"); \
-		grep -Fxq $$'\tbuild\tGOOS='"$$os" <<<"$$info"; \
-		grep -Fxq $$'\tbuild\tGOARCH='"$$arch" <<<"$$info"; \
-		if [[ $$target == linux/amd64 && $$(go env GOHOSTOS)/$$(go env GOHOSTARCH) == $$target ]]; then \
+		$(call CHECK_BINARY,$$tmp/$$exe,$$os,$$arch); \
+		if [[ $$host == "$$target" ]]; then \
 			[[ $$("$$tmp/$$exe" version) == "$${TAG#v}" ]]; \
 			[[ $$("$$tmp/$$exe" --version) == "vrcvh version $${TAG#v}" ]]; \
 		fi; \
@@ -48,6 +79,7 @@ dist: wrapper
 			archive=$$base.zip; \
 			zip -qj "$$tmp/dist/$$archive" "$$tmp/$$exe"; \
 			unzip -t "$$tmp/dist/$$archive"; \
+			[[ $$(unzip -Z1 "$$tmp/dist/$$archive") == "$$exe" ]]; \
 		else \
 			archive=$$base.tar.gz; \
 			tar -czf "$$tmp/dist/$$archive" -C "$$tmp" "$$exe"; \

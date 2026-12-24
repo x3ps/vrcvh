@@ -1,0 +1,75 @@
+name: Go
+
+on:
+  workflow_call:
+    inputs:
+      goal:
+        type: string
+        required: true
+      target:
+        type: string
+        default: ''
+      tag:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      TAG: ${{ inputs.tag || 'v0.0.0-ci' }}
+      DIST_TARGET: ${{ inputs.target }}
+      GOAL: ${{ inputs.goal }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - name: Locate compiler caches
+        id: go
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$GOAL" in
+            test|race) profile='test' ;;
+            scan) profile=audit ;;
+            dist) profile=build ;;
+            *) exit 1 ;;
+          esac
+          echo "PROFILE=$profile" >> "$GITHUB_ENV"
+          info=$(nix develop --no-update-lock-file ".#$profile" -c go env -json GOVERSION GOCACHE GOMODCACHE)
+          jq -r '"compiler=\(.GOVERSION)\npaths<<EOF\n\(.GOCACHE)\n\(.GOMODCACHE)\nEOF"' <<<"$info" >> "$GITHUB_OUTPUT"
+          echo "target=${DIST_TARGET//\//-}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache
+        with:
+          path: ${{ steps.go.outputs.paths }}
+          key: go-${{ runner.os }}-${{ runner.arch }}-${{ inputs.goal }}-${{ steps.go.outputs.target }}-${{ steps.go.outputs.compiler }}-${{ hashFiles('go.mod', 'go.sum', 'flake.lock') }}
+      - name: Verify modules and run ${{ inputs.goal }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          nix develop --no-update-lock-file ".#$PROFILE" -c bash -euo pipefail -s <<'BUILD'
+            go mod download
+            go mod verify
+            make "$GOAL"
+          BUILD
+          git diff --exit-code -- go.mod go.sum flake.lock
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.goal == 'dist'
+        with:
+          name: dist-${{ steps.go.outputs.target }}
+          path: bin/dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+          overwrite: true
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: success() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ steps.go.outputs.paths }}
+          key: ${{ steps.cache.outputs.cache-primary-key }}

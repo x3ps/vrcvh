@@ -15,7 +15,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -29,7 +29,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
       - name: Validate release tag
         id: release
         env:
@@ -39,7 +38,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ $DELETED != true ]] || { echo 'Cannot release a deleted tag' >&2; exit 1; }
-          channel=$(nix develop --no-update-lock-file . -c bash packaging/release-tag.sh "$TAG")
+          channel=$(bash packaging/release-tag.sh "$TAG")
           printf 'tag=%s\nchannel=%s\n' "$TAG" "$channel" >> "$GITHUB_OUTPUT"
 
   verify:
@@ -48,179 +47,266 @@ jobs:
     with:
       tag: ${{ needs.prepare.outputs.tag }}
 
-  image:
+  authorize:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
     needs: [prepare, verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      # GitHub hides drafts from tokens without push access.
+      contents: write
+    steps:
+      - name: Check the pushed tag and reject foreign drafts before registry writes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $GITHUB_REF == "refs/tags/$TAG" ]]
+          [[ $(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha) == "$GITHUB_SHA" ]]
+          prefix="<!-- vrcvh $GH_REPO $GITHUB_RUN_ID $GITHUB_SHA "
+          gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
+            jq -se --arg tag "$TAG" --arg prefix "$prefix" --arg sha "$GITHUB_SHA" --arg channel "$CHANNEL" '
+              [.[][] | select(.tag_name == $tag)] |
+              length == 0 or (length == 1 and (.[0] |
+                .draft == true and .author.login == "github-actions[bot]" and .target_commitish == $sha and
+                .prerelease == ($channel == "prerelease") and (.body | contains($prefix))))'
+
+  push-image:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
+    needs: authorize
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      packages: write
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: amd64
-            runner: ubuntu-24.04
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+        arch: [amd64, arm64]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-assets
-          path: assets/
+          name: image-${{ matrix.arch }}
+          path: image/
           digest-mismatch: error
-      - name: Build and test the native container and AppImage
-        id: image
+      - name: Push and read back the platform by manifest digest
         env:
-          TAG: ${{ needs.prepare.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
           ARCH: ${{ matrix.arch }}
         shell: bash
         run: |
           set -euo pipefail
-          (cd assets && sha256sum -c SHA256SUMS)
-          mkdir -p bin
-          tar -xzf "assets/vrcvh_${TAG}_linux_${ARCH}.tar.gz" -C bin vrcvh
-          [[ $(bin/vrcvh version) == "${TAG#v}" ]]
-          nix develop --no-update-lock-file . -c bash -euo pipefail -s <<'SMOKE'
-            image=$(make -s image-archive)
-            docker load < "$image"
-            platform=$(docker image inspect --format "{{.Os}}/{{.Architecture}} {{.Config.User}}" vrcvh:local)
-            [[ $platform == "linux/$ARCH 10001:10001" ]]
-            version=$(docker run --rm --network none --read-only vrcvh:local version)
-            [[ $version == "${TAG#v}" ]]
-            file=$(make -s appimage)
-            bash packaging/test-appimage.sh "$file" "$TAG"
-            printf 'path=%s\nappimage=%s\n' "$image" "$file" >> "$GITHUB_OUTPUT"
-          SMOKE
+          shopt -s dotglob nullglob
+          files=(image/*)
+          file="image/image-$ARCH.tar.gz"
+          [[ ${#files[@]} == 1 && ${files[0]} == "$file" && -f $file && -s $file && ! -L $file ]]
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          skopeo inspect --config "docker-archive:$file" > "$tmp/config"
+          jq -e --arg arch "$ARCH" '.os == "linux" and .architecture == $arch and
+            .config.User == "10001:10001" and (.rootfs.diff_ids | length | . > 0 and . <= 10)' "$tmp/config"
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+          export REGISTRY_AUTH_FILE="$tmp/auth.json"
+          printf '%s\n' "$GH_TOKEN" | skopeo login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          staging="$repo:build-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${ARCH}"
+          skopeo copy --retry-times 3 --digestfile "$tmp/digest" "docker-archive:$file" "docker://$staging"
+          digest=$(<"$tmp/digest")
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          skopeo copy --retry-times 3 --preserve-digests "docker://$repo@$digest" "dir:$tmp/readback"
+          [[ $(skopeo manifest-digest "$tmp/readback/manifest.json") == "$digest" ]]
+          skopeo inspect --config "dir:$tmp/readback" | jq -e --slurpfile src "$tmp/config" '
+            .os == "linux" and .architecture == $src[0].architecture and .config.User == "10001:10001" and
+            .rootfs.diff_ids == $src[0].rootfs.diff_ids'
+          jq -r --arg arch "$ARCH" --arg digest "$digest" '
+            "\($arch) \($digest): \(.layers|length) layers, \([.layers[].size]|add) compressed bytes"' \
+            "$tmp/readback/manifest.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "$digest" > "$ARCH.digest"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.event_name == 'push'
         with:
-          name: image-${{ matrix.arch }}
-          path: ${{ steps.image.outputs.path }}
+          name: digest-${{ matrix.arch }}
+          path: ${{ matrix.arch }}.digest
           if-no-files-found: error
-          compression-level: 0
-          retention-days: 3
+          retention-days: 14
           overwrite: true
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.event_name == 'push'
+
+  index:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
+    needs: [prepare, push-image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      packages: write
+    outputs:
+      digest: ${{ steps.index.outputs.digest }}
+      latest: ${{ steps.index.outputs.latest }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: appimage-${{ matrix.arch }}
-          path: ${{ steps.image.outputs.appimage }}
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 3
-          overwrite: true
+          pattern: digest-*
+          path: digests/
+          digest-mismatch: error
+      - name: Create only an absent index and verify both descriptors
+        id: index
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s dotglob nullglob
+          dirs=(digests/*)
+          [[ ${#dirs[@]} == 2 ]]
+          declare -A digests
+          for arch in amd64 arm64; do
+            dir="digests/digest-$arch"
+            file="$dir/$arch.digest"
+            files=("$dir"/*)
+            [[ ! -L $dir && ${#files[@]} == 1 && -f $file && ! -L $file ]]
+            digest=$(<"$file")
+            [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+            printf '%s\n' "$digest" | cmp - "$file"
+            digests[$arch]=$digest
+          done
+          amd64=${digests[amd64]}
+          arm64=${digests[arm64]}
+          [[ $amd64 != "$arm64" ]]
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          export DOCKER_CONFIG="$tmp" REGISTRY_AUTH_FILE="$tmp/config.json"
+          printf '%s\n' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          lookup() {
+            if skopeo inspect --raw "docker://$repo:$1" > "$tmp/index" 2>"$tmp/error"; then
+              skopeo manifest-digest "$tmp/index"
+            elif grep -Eq ': manifest unknown(: manifest unknown)?"?$' "$tmp/error"; then
+              echo absent
+            else
+              cat "$tmp/error" >&2
+              return 1
+            fi
+          }
+          latest=$(lookup latest)
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          echo "Prior latest: $latest"
+          existing=$(lookup "$TAG")
+          if [[ $existing == absent ]]; then
+            docker buildx imagetools create -t "$repo:$TAG" "$repo@$amd64" "$repo@$arm64"
+          fi
+          skopeo inspect --raw "docker://$repo:$TAG" > "$tmp/index"
+          jq -e --arg amd64 "$amd64" --arg arm64 "$arm64" '
+            .schemaVersion == 2 and
+            ([.manifests[] | [.platform.os, .platform.architecture, .digest]] | sort ==
+              [["linux", "amd64", $amd64], ["linux", "arm64", $arm64]])' "$tmp/index"
+          digest=$(skopeo manifest-digest "$tmp/index")
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ && ( $existing == absent || $existing == "$digest" ) ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "$repo@$digest" | tee -a "$GITHUB_STEP_SUMMARY"
 
   publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
-    needs: [prepare, verify, image]
+    needs: [prepare, index]
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 20
     permissions:
       contents: write
-      packages: write
+      packages: read
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-assets
           path: assets/
           digest-mismatch: error
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: image-amd64
-          path: image-amd64/
-          digest-mismatch: error
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: image-arm64
-          path: image-arm64/
-          digest-mismatch: error
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: appimage-amd64
-          path: appimage-amd64/
-          digest-mismatch: error
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: appimage-arm64
-          path: appimage-arm64/
-          digest-mismatch: error
-      - name: Verify assets and publish the versioned index before releasing
+      - name: Verify the index, resume only this run's draft and publish
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
           CHANNEL: ${{ needs.prepare.outputs.channel }}
+          DIGEST: ${{ needs.index.outputs.digest }}
+          PRIOR_LATEST: ${{ needs.index.outputs.latest }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         shell: bash
         run: |
           set -euo pipefail
-          shopt -s nullglob dotglob
-          files=(assets/*)
-          [[ ${#files[@]} == 6 ]]
-          archives=("vrcvh_${TAG}_"{darwin_amd64,darwin_arm64,linux_amd64,linux_arm64}.tar.gz "vrcvh_${TAG}_windows_amd64.zip")
-          (
-            cd assets
-            for file in "${archives[@]}" SHA256SUMS; do
-              [[ -f $file && ! -L $file ]]
-            done
-            sha256sum "${archives[@]}" | cmp - SHA256SUMS || { echo 'Unexpected release checksums' >&2; exit 1; }
-          )
-          declare -A images refs
-          for arch in amd64 arm64; do
-            files=("image-$arch"/*)
-            [[ ${#files[@]} == 1 && -f ${files[0]} && ! -L ${files[0]} ]]
-            images[$arch]=${files[0]}
-
-            name="vrcvh_${TAG}_linux_${arch}.AppImage"
-            files=("appimage-$arch"/*)
-            [[ ${#files[@]} == 1 && ${files[0]} == "appimage-$arch/$name" ]]
-            [[ -f ${files[0]} && -s ${files[0]} && ! -L ${files[0]} ]]
-            mv "${files[0]}" assets/
-            archives+=("$name")
+          export LC_ALL=C
+          shopt -s dotglob nullglob
+          cd assets
+          files=(*)
+          [[ ${#files[@]} == 8 ]]
+          names=("vrcvh_${TAG}_"{darwin_amd64,darwin_arm64}.tar.gz
+                 "vrcvh_${TAG}_linux_"{amd64,arm64}.{AppImage,tar.gz} "vrcvh_${TAG}_windows_amd64.zip")
+          for file in "${names[@]}" SHA256SUMS; do
+            [[ -f $file && -s $file && ! -L $file ]]
           done
-          (
-            cd assets
-            printf '%s\n' "${archives[@]}" | LC_ALL=C sort | xargs sha256sum > SHA256SUMS
-            sha256sum -c SHA256SUMS
-            files=(*)
-            [[ ${#files[@]} == 8 ]]
-          )
-
-          commit=$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)
-          [[ $commit == "$GITHUB_SHA" ]] || { echo 'Release tag moved' >&2; exit 1; }
-          exists=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
-            jq -s --arg tag "$TAG" 'any(.[][]; .tag_name == $tag)')
-          if [[ $exists != false ]]; then
-            echo "Release or draft already exists for $TAG; inspect it before retrying" >&2
-            exit 1
+          sha256sum "${names[@]}" | cmp - SHA256SUMS
+          expected=$(for file in "${files[@]}"; do
+            sum=$(sha256sum "$file")
+            jq -n --arg name "$file" --argjson size "$(stat -c%s "$file")" --arg digest "sha256:${sum%% *}" \
+              '{name:$name, size:$size, digest:$digest, state:"uploaded"}'
+          done | jq -s .)
+          [[ $DIGEST =~ ^sha256:[0-9a-f]{64}$ ]]
+          repo="ghcr.io/${GH_REPO,,}"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          export REGISTRY_AUTH_FILE="$tmp/auth.json"
+          printf '%s\n' "$GH_TOKEN" | skopeo login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          check_refs() {
+            [[ $(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha) == "$GITHUB_SHA" ]]
+            skopeo inspect --raw "docker://$repo:$TAG" > "$tmp/index"
+            [[ $(skopeo manifest-digest "$tmp/index") == "$DIGEST" ]]
+          }
+          marker="<!-- vrcvh $GH_REPO $GITHUB_RUN_ID $GITHUB_SHA $DIGEST -->"
+          load_release() {
+            gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
+              jq -s --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)]' > "$tmp/releases"
+          }
+          verify_release() {
+            jq -e --arg marker "$marker" --arg sha "$GITHUB_SHA" --arg channel "$CHANNEL" \
+              --argjson expected "$expected" --argjson draft "$1" --argjson complete "$2" '
+              length == 1 and (.[0] |
+                (.assets | map({name,size,digest,state})) as $actual |
+                .author.login == "github-actions[bot]" and .draft == $draft and
+                .target_commitish == $sha and (.body | contains($marker)) and
+                .prerelease == ($channel == "prerelease") and
+                ($actual - $expected | length == 0) and
+                ($actual | length == (unique_by(.name) | length)) and
+                (if $complete then ($actual | length == 8) else true end))' "$tmp/releases"
+          }
+          check_refs
+          load_release
+          if jq -e 'length == 0' "$tmp/releases"; then
+            flags=(--verify-tag --draft --target "$GITHUB_SHA" --title "$TAG" --generate-notes)
+            if [[ $CHANNEL == prerelease ]]; then flags+=(--prerelease); fi
+            notes=$(printf 'Container: %s@%s\n\n%s\n' "$repo" "$DIGEST" "$marker")
+            gh release create "$TAG" "${flags[@]}" --notes "$notes"
+            load_release
           fi
-
-          repo="ghcr.io/${GITHUB_REPOSITORY,,}"
-          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          trap 'docker logout ghcr.io' EXIT
-          flags=(--verify-tag --draft --generate-notes --title "$TAG")
-          if [[ $CHANNEL == prerelease ]]; then flags+=(--prerelease); fi
-          gh release create "$TAG" "${flags[@]}" "${archives[@]/#/assets/}" assets/SHA256SUMS
-
-          for arch in amd64 arm64; do
-            docker load < "${images[$arch]}"
-            platform=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' vrcvh:local)
-            [[ $platform == "linux/$arch" ]]
-            staging="$repo:build-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${arch}"
-            docker tag vrcvh:local "$staging"
-            docker push "$staging"
-            ref=$(docker image inspect "$staging" | jq -er --arg repo "$repo" '
-              .[0].RepoDigests | map(select(startswith($repo + "@sha256:")))
-              | select(length == 1) | .[0] | select(test("@sha256:[0-9a-f]{64}$"))')
-            refs[$arch]=$ref
+          verify_release true false
+          missing=()
+          for file in "${files[@]}"; do
+            if ! jq -e --arg file "$file" 'any(.[0].assets[]; .name == $file)' "$tmp/releases" >/dev/null; then
+              missing+=("$file")
+            fi
           done
-          docker buildx imagetools create -t "$repo:$TAG" "${refs[amd64]}" "${refs[arm64]}"
-          docker buildx imagetools inspect --raw "$repo:$TAG" |
-            jq -e --arg amd64 "${refs[amd64]#*@}" --arg arm64 "${refs[arm64]#*@}" '
-              [.manifests[] | [.platform.os, .platform.architecture, .digest]] | sort ==
-              [["linux", "amd64", $amd64], ["linux", "arm64", $arm64]]'
+          if (( ${#missing[@]} )); then gh release upload "$TAG" "${missing[@]}"; fi
+          load_release
+          verify_release true true
+          check_refs
           gh release edit "$TAG" --draft=false --latest=false
+          load_release
+          verify_release false true
+          jq -e '.[0].immutable == true' "$tmp/releases"
+          if [[ $CHANNEL == prerelease ]]; then
+            if skopeo inspect --raw "docker://$repo:latest" > "$tmp/latest" 2>"$tmp/error"; then
+              [[ $(skopeo manifest-digest "$tmp/latest") == "$PRIOR_LATEST" ]]
+            else
+              [[ $PRIOR_LATEST == absent ]]
+              grep -Eq ': manifest unknown(: manifest unknown)?"?$' "$tmp/error"
+            fi
+            echo "Unchanged latest: $PRIOR_LATEST"
+          fi
 
   promote:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted && needs.prepare.outputs.channel == 'stable'
@@ -246,8 +332,10 @@ jobs:
               | select(test("^v[0-9]+[.][0-9]+[.][0-9]+$"))' | LC_ALL=C sort -V | tail -n 1)
           [[ -n $highest ]]
           repo="ghcr.io/${GITHUB_REPOSITORY,,}"
-          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          trap 'docker logout ghcr.io' EXIT
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          export DOCKER_CONFIG="$tmp"
+          printf '%s\n' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker buildx imagetools inspect --raw "$repo:$highest" |
             jq -e '[.manifests[] | [.platform.os, .platform.architecture]] | sort ==
               [["linux", "amd64"], ["linux", "arm64"]]'

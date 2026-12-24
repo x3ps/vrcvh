@@ -4,7 +4,18 @@ description: "Build the local Linux image, keep four persistent volumes and chec
 weight: 30
 ---
 
-Use Linux with Nix flakes, Docker Engine, the Compose v2 plugin and Bash. Run commands from the repository root. The packaged service uses **host networking**: it shares the Linux host's network, binds `127.0.0.1:17654` and needs no port mapping. Stop any [manual server]({{< relref "/docs/start/server" >}}) on that port. Do not expose it on all interfaces.
+Use Linux with Docker Engine, the Compose v2 plugin and Bash. Building from source also requires Nix flakes. Run commands from the repository root. The packaged service uses **host networking**: it shares the Linux host's network, binds `127.0.0.1:17654` and needs no port mapping. Stop any [manual server]({{< relref "/docs/start/server" >}}) on that port. Do not expose it on all interfaces.
+
+## Pull a release by digest
+
+For Linux amd64 or arm64, copy the complete `ghcr.io/x3ps/vrcvh@sha256:…` reference from the [release notes](https://github.com/x3ps/vrcvh/releases). On first install, pull it and assign the local name used by Compose. For an existing service, follow the update steps below **before** replacing the local tag.
+
+```bash
+read -r -p 'Container reference: ' image
+docker pull "$image" && docker image tag "$image" vrcvh:local
+```
+
+This uses the public image without a login. Skip the source build below. The digest identifies the exact release; do not switch Compose to `latest`.
 
 ## Build and load the image
 

@@ -29,9 +29,10 @@ let
     inherit sha256;
   };
   runtimeTag = "20251108";
+  toolTag = "1.9.1";
   ytTag = "2026.12.12";
   denoTag = "v2.9.10";
-  tool = asset "AppImage/appimagetool" "1.9.1" "appimagetool-${platform.cpu}.AppImage" platform.tool;
+  tool = asset "AppImage/appimagetool" toolTag "appimagetool-${platform.cpu}.AppImage" platform.tool;
   runtime = asset "AppImage/type2-runtime" runtimeTag "runtime-${platform.cpu}" platform.runtime;
   yt = asset "yt-dlp/yt-dlp" ytTag "${platform.loader}.zip" platform.yt;
   deno = asset "denoland/deno" denoTag "deno-${platform.cpu}-unknown-linux-gnu.zip" platform.deno;
