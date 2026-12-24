@@ -27,7 +27,9 @@
           };
         in { default = pkgs.mkShell {
           packages = with pkgs; [ compiler gopls gnumake git sqlite ffmpeg-full yt-dlp deno curl jq lb pkg-config stdenv.cc hugo pagefind ]
-            ++ lib.optionals stdenv.hostPlatform.isLinux [ docker-client docker-compose systemd caddy ];
+            ++ lib.optionals stdenv.hostPlatform.isLinux [
+              docker-client docker-compose systemd caddy zip unzip
+            ];
           GOTOOLCHAIN = "local";
         }; });
     };

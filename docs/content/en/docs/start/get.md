@@ -6,6 +6,8 @@ weight = 10
 
 Check [GitHub Releases](https://github.com/x3ps/vrcvh/releases) first. If a release offers a file for your operating system and CPU architecture, download it from the project. On Proton, use the Linux executable to install the embedded Windows adapter. On Windows, use the Windows x64 executable.
 
+Choose `amd64` for x64 or `arm64` for Apple Silicon and Linux ARM64. Compare the archive’s SHA-256 with its entry in `SHA256SUMS` from the same release before extracting `vrcvh` (Linux and macOS) or `vrcvh.exe` (Windows). The archives do not include server media tools.
+
 ## Build if there’s no suitable file
 
 From the [source](https://github.com/x3ps/vrcvh) root on Linux or macOS with Nix, `flakes` and `nix-command` enabled, choose one target. The first build needs network access.
