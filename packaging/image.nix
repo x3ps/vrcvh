@@ -29,6 +29,7 @@ in dockerTools.buildLayeredImage {
     chown 10001:10001 var/lib/vrcvh var/cache/vrcvh var/tmp/vrcvh run/vrcvh-key
   '';
   config = {
+    Labels."org.opencontainers.image.source" = "https://github.com/x3ps/vrcvh";
     User = "10001:10001";
     Entrypoint = [ "/bin/vrcvh" ];
     Cmd = [ "serve" "--config" "/etc/vrcvh/config.toml" ];

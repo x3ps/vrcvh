@@ -27,7 +27,9 @@ On Linux, run the same checks and packaging as CI without publishing:
 nix develop --no-update-lock-file . -c env TAG=v1.2.3-rc.1 make check dist
 ```
 
-`bin/dist/` contains five archives and `SHA256SUMS`.
+`bin/dist/` contains five archives and `SHA256SUMS`. **Actions → Release → Run workflow** also tests both native Linux images without publishing. Only a pushed `vMAJOR.MINOR.PATCH` tag, optionally followed by a SemVer prerelease suffix, publishes to GitHub Releases and `ghcr.io/x3ps/vrcvh`. Prereleases never advance `latest`.
+
+If publishing fails, inspect the release and image tags. Delete only a confirmed incomplete draft, keep the Git tag and retry the failed job. Never replace a published release. If only promotion failed, rerun just `promote`.
 
 ## Preview the website
 
