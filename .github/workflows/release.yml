@@ -66,11 +66,13 @@ jobs:
         run: |
           set -euo pipefail
           [[ $GITHUB_REF == "refs/tags/$TAG" ]]
-          [[ $(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha) == "$GITHUB_SHA" ]]
+          sha=$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq .sha)
+          [[ $sha == "$GITHUB_SHA" ]] || { echo "Tag $TAG moved" >&2; exit 1; }
           prefix="<!-- vrcvh $GH_REPO $GITHUB_RUN_ID $GITHUB_SHA "
           gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
             jq -se --arg tag "$TAG" --arg prefix "$prefix" --arg sha "$GITHUB_SHA" --arg channel "$CHANNEL" '
-              [.[][] | select(.tag_name == $tag)] |
+              if length == 0 or any(.[]; type != "array") or any(.[][]; (.tag_name | type) != "string")
+              then error("Invalid release list") else [.[][] | select(.tag_name == $tag)] end |
               length == 0 or (length == 1 and (.[0] |
                 .draft == true and .author.login == "github-actions[bot]" and .target_commitish == $sha and
                 .prerelease == ($channel == "prerelease") and (.body | contains($prefix))))'
@@ -252,58 +254,148 @@ jobs:
           trap 'rm -rf "$tmp"' EXIT
           export REGISTRY_AUTH_FILE="$tmp/auth.json"
           printf '%s\n' "$GH_TOKEN" | skopeo login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          check_refs() {
-            [[ $(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha) == "$GITHUB_SHA" ]]
-            skopeo inspect --raw "docker://$repo:$TAG" > "$tmp/index"
-            [[ $(skopeo manifest-digest "$tmp/index") == "$DIGEST" ]]
-          }
           marker="<!-- vrcvh $GH_REPO $GITHUB_RUN_ID $GITHUB_SHA $DIGEST -->"
-          load_release() {
-            gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
-              jq -s --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)]' > "$tmp/releases"
+          api="https://api.github.com/repos/$GH_REPO"
+          die() { echo "$*" >&2; exit 1; }
+
+          # Read callbacks return false only for transient failures or pending writes.
+          retry_read() {
+            local delay
+            for delay in 0 1 2 4; do
+              if (( delay )); then sleep "$delay"; fi
+              if "$@"; then return 0; fi
+            done
+            die "Timed out waiting for $*"
+          }
+          # Never replay a write. A timeout or 5xx requires reconciliation by reading.
+          request() {
+            local method=$1 url=$2 want=$3 status rc=0
+            shift 3
+            status=$(curl -q -sS --connect-timeout 10 --max-time 30 -X "$method" \
+              -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+              -D "$tmp/headers" -o "$tmp/response" -w '%{http_code}' "$@" "$url") || rc=$?
+            if [[ $status == "$want" && $rc == 0 ]]; then return 0; fi
+            echo "$method $url: HTTP $status (curl $rc)" >&2
+            if grep -qi '^Retry-After:' "$tmp/headers"; then die "API requested a pause; retry this job later"; fi
+            case "$status" in
+              5??) return 1 ;;
+              404) if [[ $method == GET && $url == "$api/releases/"* ]]; then return 1; fi ;;
+              000|"$want") case "$rc" in 6|7|16|18|28|52|55|56|92) return 1 ;; esac ;;
+            esac
+            die "Unexpected response to $method $url"
+          }
+          read_tag() {
+            request GET "$api/commits/refs/tags/$TAG" 200 || return 1
+            jq -se --arg sha "$GITHUB_SHA" 'length == 1 and .[0].sha == $sha' "$tmp/response" >/dev/null ||
+              die "Tag $TAG no longer points to $GITHUB_SHA"
+          }
+          check_refs() {
+            retry_read read_tag
+            skopeo inspect --raw "docker://$repo:$TAG" > "$tmp/index"
+            [[ $(skopeo manifest-digest "$tmp/index") == "$DIGEST" ]] || die "Index digest changed for $TAG"
+          }
+
+          discover() {
+            local rc=0 status
+            timeout 60 gh api --paginate "repos/$GH_REPO/releases?per_page=100" > "$tmp/pages" 2>"$tmp/error" || rc=$?
+            if (( rc )); then
+              status=$(grep -Eo 'HTTP [0-9]{3}' "$tmp/error" || true)
+              echo "Cannot list releases: ${status:-request failed}" >&2
+              if [[ $status == 'HTTP 5'?? || $rc == 124 ]]; then return 1; fi
+              if [[ -z $status ]] && grep -Eqi 'timeout|deadline exceeded' "$tmp/error"; then return 1; fi
+              die "Release discovery failed"
+            fi
+            release_id=$(jq -rse --arg tag "$TAG" '
+              if length == 0 or any(.[]; type != "array") or
+                any(.[][]; (.tag_name | type) != "string" or (.id | type) != "number" or .id <= 0 or .id != (.id | floor))
+              then error("Invalid release list or release ID") else [.[][] | select(.tag_name == $tag)] end |
+              if length > 1 then error("Multiple releases for this tag")
+              elif length == 1 then .[0].id else "" end' "$tmp/pages") || die "Cannot select release for $TAG"
+            [[ -n $release_id || $1 == initial ]]
           }
           verify_release() {
-            jq -e --arg marker "$marker" --arg sha "$GITHUB_SHA" --arg channel "$CHANNEL" \
-              --argjson expected "$expected" --argjson draft "$1" --argjson complete "$2" '
-              length == 1 and (.[0] |
-                (.assets | map({name,size,digest,state})) as $actual |
-                .author.login == "github-actions[bot]" and .draft == $draft and
-                .target_commitish == $sha and (.body | contains($marker)) and
-                .prerelease == ($channel == "prerelease") and
-                ($actual - $expected | length == 0) and
-                ($actual | length == (unique_by(.name) | length)) and
-                (if $complete then ($actual | length == 8) else true end))' "$tmp/releases"
+            jq -se --argjson id "${release_id:-null}" --arg tag "$TAG" --arg marker "$marker" \
+              --arg sha "$GITHUB_SHA" --arg channel "$CHANNEL" --argjson expected "$expected" \
+              --arg uploads "https://uploads.github.com/repos/$GH_REPO/releases/" '
+              if length != 1 then error("Expected one release") else .[0] end |
+              if (.id | type) != "number" or .id <= 0 or .id != (.id | floor) or ($id != null and .id != $id)
+                then error("Invalid or mismatched release ID")
+              elif .tag_name != $tag then error("Release tag mismatch")
+              elif .author.login != "github-actions[bot]" then error("Foreign release author")
+              elif .target_commitish != $sha then error("Release target SHA mismatch")
+              elif (.body | type) != "string" or (.body | contains($marker) | not) then error("Run marker mismatch")
+              elif .prerelease != ($channel == "prerelease") then error("Release channel mismatch")
+              elif (.draft | type) != "boolean" or (.draft and .immutable == true) then error("Invalid draft state")
+              elif .draft and .upload_url != ($uploads + (.id | tostring) + "/assets{?name,label}")
+                then error("Invalid release upload URL")
+              elif (.assets | type) != "array" then error("Invalid release assets")
+              elif (.assets | length != (unique_by(.name) | length)) then error("Duplicate asset name")
+              elif any(.assets[]; .state != "uploaded") then error("Asset is not uploaded")
+              elif ([.assets[].name] - [$expected[].name] | length > 0) then error("Unexpected asset name")
+              elif ((.assets | map({name,size,digest,state})) - $expected | length > 0)
+                then error("Asset size or SHA-256 mismatch")
+              elif .draft == false and .immutable != true then error("Published release is not immutable")
+              elif .draft == false and (.assets | length) != 8 then error("Incomplete published release")
+              else . end' "$tmp/response" > "$tmp/release" || die "Release validation failed for $TAG"
           }
+          read_release() {
+            request GET "$api/releases/$release_id" 200 || return 1
+            verify_release
+            case "$1" in
+              existing) return 0 ;;
+              published) jq -e '.draft == false' "$tmp/release" >/dev/null; return ;;
+            esac
+            jq -e .draft "$tmp/release" >/dev/null || die "Expected a draft for $TAG"
+            case "$1" in
+              draft) return 0 ;;
+              asset) jq -e --arg name "$2" 'any(.assets[]; .name == $name)' "$tmp/release" >/dev/null ;;
+              complete) jq -e '.assets | length == 8' "$tmp/release" >/dev/null ;;
+            esac
+          }
+
+          retry_read discover initial
           check_refs
-          load_release
-          if jq -e 'length == 0' "$tmp/releases"; then
-            flags=(--verify-tag --draft --target "$GITHUB_SHA" --title "$TAG" --generate-notes)
-            if [[ $CHANNEL == prerelease ]]; then flags+=(--prerelease); fi
+          if [[ -n $release_id ]]; then
+            retry_read read_release existing
+          else
             notes=$(printf 'Container: %s@%s\n\n%s\n' "$repo" "$DIGEST" "$marker")
-            gh release create "$TAG" "${flags[@]}" --notes "$notes"
-            load_release
-          fi
-          verify_release true false
-          missing=()
-          for file in "${files[@]}"; do
-            if ! jq -e --arg file "$file" 'any(.[0].assets[]; .name == $file)' "$tmp/releases" >/dev/null; then
-              missing+=("$file")
+            payload=$(jq -n --arg tag "$TAG" --arg sha "$GITHUB_SHA" --arg channel "$CHANNEL" --arg body "$notes" '
+              {tag_name:$tag, name:$tag, target_commitish:$sha, draft:true, prerelease:($channel == "prerelease"),
+               generate_release_notes:true, body:$body}')
+            if request POST "$api/releases" 201 --json "$payload"; then
+              verify_release
+              jq -e .draft "$tmp/release" >/dev/null || die "Creation did not return a draft"
+              release_id=$(jq -r .id "$tmp/release")
+            else
+              retry_read discover created
+              retry_read read_release draft
             fi
-          done
-          if (( ${#missing[@]} )); then gh release upload "$TAG" "${missing[@]}"; fi
-          load_release
-          verify_release true true
-          check_refs
-          gh release edit "$TAG" --draft=false --latest=false
-          load_release
-          verify_release false true
-          jq -e '.[0].immutable == true' "$tmp/releases"
+          fi
+
+          if jq -e .draft "$tmp/release" >/dev/null; then
+            upload=$(jq -r '.upload_url | rtrimstr("{?name,label}")' "$tmp/release")
+            jq -r --argjson expected "$expected" '([$expected[].name] - [.assets[].name])[]' \
+              "$tmp/release" > "$tmp/missing"
+            # The validated SemVer tag and fixed filename parts use only URL-unreserved characters.
+            while IFS= read -r file; do
+              if ! request POST "$upload?name=$file" 201 --max-time 300 \
+                  -H 'Content-Type: application/octet-stream' --upload-file "$file"; then
+                retry_read read_release asset "$file"
+              fi
+            done < "$tmp/missing"
+            retry_read read_release complete
+            check_refs
+            request PATCH "$api/releases/$release_id" 200 --json '{"draft":false,"make_latest":"false"}' ||
+              echo "Checking publication after lost PATCH response" >&2
+            retry_read read_release published
+          fi
+          echo "Verified immutable release $release_id for $TAG"
           if [[ $CHANNEL == prerelease ]]; then
             if skopeo inspect --raw "docker://$repo:latest" > "$tmp/latest" 2>"$tmp/error"; then
-              [[ $(skopeo manifest-digest "$tmp/latest") == "$PRIOR_LATEST" ]]
+              [[ $(skopeo manifest-digest "$tmp/latest") == "$PRIOR_LATEST" ]] || die "Prerelease changed latest"
             else
-              [[ $PRIOR_LATEST == absent ]]
-              grep -Eq ': manifest unknown(: manifest unknown)?"?$' "$tmp/error"
+              [[ $PRIOR_LATEST == absent ]] || die "Prerelease lost latest"
+              grep -Eq ': manifest unknown(: manifest unknown)?"?$' "$tmp/error" || die "Cannot confirm latest is still absent"
             fi
             echo "Unchanged latest: $PRIOR_LATEST"
           fi

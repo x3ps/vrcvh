@@ -3,14 +3,14 @@ key = "spec-tooling"
 kind = "spec"
 area = "tooling"
 state = "active"
-version = "v-247b46b78d3d5a23"
-seq = 8
-base = "v-88d0b2dea141ee9f"
+version = "v-d8055e969677b25a"
+seq = 9
+base = "v-247b46b78d3d5a23"
 author = "agent"
 human = false
 adr = false
 title = "Toolchain"
-at = 2026-12-24
+at = 2026-12-25
 ```
 
 - The locked shell provides Go, media tools, lb and stdio gopls MCP. d-0001
@@ -22,3 +22,4 @@ at = 2026-12-24
 - Package the verified Linux binaries as native AppImages with private tools and static sources. Test without Nix or FUSE before extending release checksums. Install services from permanent extractions only. d-0056
 - Check Compose and read back each image by digest before opening a draft. Resume only verified uploads from the same run. d-0057
 - Only trusted main jobs populate Go and AppImage dependency caches. d-0059
+- Publish by release ID. Resolve uncertain writes with bounded reads and accept a complete immutable release from the same run without writing again. d-0060

@@ -35,7 +35,7 @@ Download all eight release files into an empty directory and run `sha256sum -c S
 
 Only a pushed `vMAJOR.MINOR.PATCH` tag, optionally followed by a SemVer prerelease suffix, publishes to GitHub Releases and `ghcr.io/x3ps/vrcvh`. Prereleases never advance `latest`.
 
-If publishing fails, inspect the tag, image digests and draft. For a transient failure, **re-run failed jobs in the same run**. Only a matching index and that run's own draft with verified uploads can be reused. Do not delete drafts, move tags or replace published files. If the code needs a fix, use a new version. If only promotion failed, rerun just `promote`.
+If publishing fails, inspect the tag, image digests and release. For a transient failure, **re-run failed jobs in the same run**, not the whole workflow. `publish` verifies the index and existing uploads, adds only missing files to that run's draft, or confirms that the complete release is already immutable. Do not delete or recreate the release, move the tag or replace files. If the code needs a fix, use a new version. If only promotion failed, rerun just `promote`.
 
 Review weekly Dependabot PRs manually. **Actions → Dependencies → Run workflow** scans for reachable vulnerabilities and lists available updates without changing the repository.
 
