@@ -19,16 +19,16 @@
     "lorebook-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1797413240,
-        "narHash": "sha256-GET9HO4xjZdMhBIX82wgat+eymUu7JoEAYnxCKJq2TY=",
+        "lastModified": 1798308548,
+        "narHash": "sha256-b1/CujzkOjfi40BKIarAJM/3xEy97M2OoOwiEQOWrmA=",
         "owner": "bobuk",
         "repo": "lorebook",
-        "rev": "f7522465a75427feba453c276bc3f101198e2f45",
+        "rev": "416901b76f67792bcd17ae25f623e775e89b71ca",
         "type": "github"
       },
       "original": {
         "owner": "bobuk",
-        "ref": "v0.1.2",
+        "ref": "v0.2.1",
         "repo": "lorebook",
         "type": "github"
       }

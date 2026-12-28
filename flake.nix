@@ -4,7 +4,7 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     # 26.11 removed x86_64-darwin; 26.05 is the last supporting branch.
     intel-darwin.url = "github:NixOS/nixpkgs/nixpkgs-26.05-darwin";
-    lorebook-src = { url = "github:bobuk/lorebook/v0.1.2"; flake = false; };
+    lorebook-src = { url = "github:bobuk/lorebook/v0.2.1"; flake = false; };
   };
   outputs = { self, nixpkgs, intel-darwin, lorebook-src }:
     let
